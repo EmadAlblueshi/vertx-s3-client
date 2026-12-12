@@ -453,11 +453,11 @@ public interface S3Client {
    * {@link #listMultipartUploads(String, String)} finds it. The same happens when the client is
    * closed because its verticle is undeployed or its {@code Vertx} is closed.
    * <p>
-   * Known issue (Vert.x 5.2.3): an upload that fails, or that closing cuts off, while the server
-   * or the network has stopped taking its data leaves its connection open until an idle timeout
-   * ({@code HttpClientOptions.setIdleTimeout}) or the server closes it, and closing waits for
-   * that. Set an idle timeout in production: it's what bounds a request whose server or network
-   * goes silent (see {@link S3ClientOptions#getHttpClientOptions()}).
+   * Known issue (Vert.x 5.2.3 and 5.2.4): an upload that fails, or that closing cuts off, while
+   * the server or the network has stopped taking its data leaves its connection open until an
+   * idle timeout ({@code HttpClientOptions.setIdleTimeout}) or the server closes it, and closing
+   * waits for that. Set an idle timeout in production: it's what bounds a request whose server or
+   * network goes silent (see {@link S3ClientOptions#getHttpClientOptions()}).
    *
    * @return a future completed on the caller's context once the client is closed
    */

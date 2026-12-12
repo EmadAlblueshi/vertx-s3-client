@@ -102,10 +102,12 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
 - Maven, single module.
 - **Java:** main and test code both compile with `--release 11` (the Vert.x 5 baseline;
   `maven.compiler.release` 11, no `testRelease`). The full suite runs on JDK 21.
-- **Vert.x 5.2.x, pinned to an exact version** in the pom (currently 5.2.3). For `1.0.0-RC.3` it
-  is exactly 5.2.4 GA from Maven Central (owner decision, 2026-12-11): no snapshot, CR or milestone
-  anywhere in the build, every `io.vertx` and Netty artifact a release version, and no Vert.x or
-  Netty override in the pom unless the owner is shown why it's needed. Transport is
+- **Vert.x 5.2.x, pinned to an exact version** in the pom (currently 5.2.4). For `1.0.0-RC.3` it
+  is exactly 5.2.4 GA from Maven Central (owner decisions, 2026-12-11 and 2026-12-12): no
+  snapshot, CR, milestone, alpha or beta version among the library's dependencies in any scope
+  (what `mvn dependency:tree` shows); every `io.vertx` and Netty artifact a release version; no
+  Vert.x or Netty override in the pom unless the owner is shown why it's needed. This rule
+  doesn't cover Maven plugins and their own dependencies. Transport is
   `io.vertx.core.http.HttpClient`. No WebClient.
 - **`vertx-core` is the only runtime dependency.** XML uses JDK StAX (`java.xml`); no Jackson
   XML, no other libraries. Its own logging module, `vertx-core-logging`, comes with it: the module
@@ -256,7 +258,7 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
    validation failures use the captured context's `succeededFuture(...)`/`failedFuture(...)`.
    Never return a Future built on a context-less `Promise.promise()`, `Future.succeededFuture`
    or `Future.failedFuture`. Combinators `Future.all`/`any`/`join` are context-less too
-   (verified in 5.2.3): complete a captured-context promise from them instead. That way,
+   (verified in 5.2.3 and 5.2.4): complete a captured-context promise from them instead. That way,
    which context a listener runs on never depends on response timing, i.e. on whether the
    Future completed before or after the caller attached its listener.
 4. **Streams:** `ReadStream`/`WriteStream` handlers (`handler`, `endHandler`,
@@ -406,15 +408,15 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   longest silence of a request: a copy may send nothing until it is done, and nothing is read
   while an object stream is paused. A longer one notices a dead connection later, and lets closing
   wait longer in the known issue below.
-- **Known issue: a reset request can keep its connection** (Vert.x 5.2.3; owner decision,
+- **Known issue: a reset request can keep its connection** (Vert.x 5.2.3 and 5.2.4; owner decision,
   2026-12-04). Resetting an HTTP/1.1 request closes its connection, and Vert.x first writes out
   whatever is queued for it, without limit, while `HttpClient.close()` and `shutdown(timeout)`
   leave a connection that is already closing alone. So when an upload fails, or the client
   closes, while a request's bytes are still queued, because the server or the network stopped
   taking them, the connection stays open until an idle timeout (`HttpClientOptions.setIdleTimeout`)
   or the server closes it, and `close()`, an undeploy or `Vertx.close()` waits for it. A Vert.x
-  bug, Vert.x issue #6614 (https://github.com/eclipse-vertx/vert.x/issues/6614); still present on
-  `5.2.4-SNAPSHOT` and `master` (checked 2026-12-04).
+  bug, Vert.x issue #6614 (https://github.com/eclipse-vertx/vert.x/issues/6614); still present in
+  5.2.4 (checked 2026-12-12) and on `master` (checked 2026-12-04).
   The library doesn't work around it (owner decision, 2026-12-04: no workarounds): the docs
   require an idle timeout in production, and the tests of this case set one. Remove this entry
   and the docs' notes once a Vert.x release fixes it (see "Known issues" in the plan).

@@ -54,7 +54,7 @@ final class ContextSupport {
   /**
    * Registers a resource that is shut down when its owner closes: the current context's close
    * future inside a verticle (undeploy), otherwise the {@code Vertx} instance's (close). This is
-   * how Vert.x 5.2.3 registers its own {@code HttpClient}.
+   * how Vert.x 5.2.4 registers its own {@code HttpClient}.
    *
    * @param shutdown shuts the resource down; called at most once through the registration
    * @return the registration; {@link Registration#close()} unregisters and shuts down

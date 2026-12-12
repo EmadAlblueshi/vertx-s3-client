@@ -29,7 +29,7 @@
     <asciidoctor-maven-plugin>2.2.6</asciidoctor-maven-plugin>
     <junit.version>5.14.4</junit.version>
     <testcontainers.version>2.0.5</testcontainers.version>
-    <vertx.version>5.2.3</vertx.version>
+    <vertx.version>5.2.4</vertx.version>
     <asciidoc.dir>${project.basedir}/src/main/asciidoc</asciidoc.dir>
     <jar.manifest>${project.basedir}/src/main/resources/META-INF/MANIFEST.MF</jar.manifest>
     <!-- JVM flags for the test JVM from the command line (-DargLine=...), e.g. for the soak;

@@ -157,7 +157,11 @@ first, verified with `mvn verify`, committed by the owner, decisions recorded he
 the Vert.x 5.2.4 bump, the range metadata and `S3ClientException.isOutcomeUnknown()`, with its
 own soak (owner decisions, 2026-12-04 and 2026-12-11). `1.0.0` then waits for gates 7 and 8.
 
-**After 1.0.0:** an API compatibility check (japicmp or revapi) in CI.
+**After 1.0.0:**
+- An API compatibility check (japicmp or revapi) in CI.
+- A review of the build plugins' versions, including whether a `maven-javadoc-plugin` release
+  avoids the pre-release libraries that 3.7.0 loads (see "Vert.x 5.2.4 for `1.0.0-RC.3`"); no
+  plugin change in `1.0.0-RC.3` (owner decision, 2026-12-12).
 
 **1.1.0 candidates:**
 - Conditional reads: `If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since`
@@ -1692,17 +1696,36 @@ part uploads. Design decisions (owner, 2026-11-22):
     - The range unit becomes case-insensitive, as RFC 9110 defines it, and the range is sent in
       canonical form: `Bytes=0-9` goes out as `bytes=0-9` (Silo answers `Bytes=0-9` with the
       whole object, Ceph RGW with the range).
-- **Vert.x 5.2.4 for `1.0.0-RC.3`** (owner decisions, 2026-12-11):
+- **Vert.x 5.2.4 for `1.0.0-RC.3`** (owner decisions, 2026-12-11 and 2026-12-12):
   - Exactly 5.2.4, for this release candidate: it must match the Vert.x version of another
     library that a consumer pins together with this one.
-  - 5.2.4 GA from Maven Central only: no snapshot, CR or milestone anywhere in the build. Every
+  - 5.2.4 GA from Maven Central only, with no snapshot, CR, milestone, alpha or beta version
+    among the library's dependencies in any scope (what `mvn dependency:tree` shows). Every
     `io.vertx` and Netty artifact resolves to a release version, and the pom overrides neither
     Vert.x nor Netty unless the owner is shown why it's needed. The bump's report includes the
     output of `mvn dependency:tree | grep -E "io.vertx|netty"`.
+  - The rule covers what consumers get, not Maven plugins and their own dependencies (owner
+    decision, 2026-12-12): "anywhere in the build", as recorded on 2026-12-11, overstated it.
   - Checked on 2026-12-11: 5.2.4 was tagged and published to Maven Central on 2026-12-09, and
     its BOM manages Netty 4.2.22.Final (5.2.3's: 4.2.20.Final). The tag contains PR #6597, the
     fix for #6589 (see "Known issues"). #6614 is still open, and 5.2.4 leaves
     `VertxConnection.writeClose` unchanged.
+  - Bumped on 2026-12-12 (step 2 below): `vertx.version` 5.2.4, through the `vertx-dependencies`
+    BOM as before, with no Vert.x or Netty override. Every `io.vertx` jar is 5.2.4 and every Netty
+    one 4.2.22.Final, except three versioned apart, at the versions the BOM manages:
+    `vertx-docgen-api` and `vertx-docgen-processor` 0.9.9 (as with 5.2.3), and
+    `netty-tcnative-classes` 2.0.86.Final (2.0.85.Final with 5.2.3). Everything resolved from
+    Maven Central alone, into an empty local repository. The internal APIs `ContextSupport` uses
+    are unchanged: their types, the classes that implement them and the `HttpClient`'s own
+    registration have the same source in 5.2.3 and 5.2.4, but for changes elsewhere in
+    `VertxImpl` (timers, Netty's I/O ratio), `TaskQueue` (how a thread awaiting a Future resumes)
+    and `HttpClientBuilderInternal` (the new `validateUri` option). The Ceph suites pass locally,
+    and Vert.x #6614 is still present (see "Known issues"). The build's local repository also
+    held 14 artifacts with pre-release versions, all brought in by Maven plugins, so outside the
+    rule. Two of them are loaded by `mvn verify` and the release build: `plexus-i18n`
+    1.0-beta-10 and `org.eclipse.sisu.inject` 0.9.0.M2, both through `maven-javadoc-plugin`
+    3.7.0, unchanged since `1.0.0-RC.1`. The plugins' versions are reviewed after `1.0.0` (see
+    "After 1.0.0").
 - **`1.0.0-RC.3`, order of work** (2026-12-11). Each step is shown to the owner as a diff first,
   verified with `mvn verify` on JDK 25, 21 and 11 and the release dry run, and committed by the
   owner:
@@ -1746,13 +1769,13 @@ part uploads. Design decisions (owner, 2026-11-22):
       owner's explicit go-ahead.
 
 ### Known issues (owner decision, 2026-12-04)
-- **A reset request can keep its connection, and closing waits for it** (Vert.x 5.2.3; R1 and
-  R4). Vert.x closes the connection of an HTTP/1.1 request reset while its bytes are still queued
-  only once they are written, and `HttpClient.close()` and `shutdown(timeout)` leave a connection
-  already closing alone. In this library, an upload that fails, or whose client is closed, while a
-  part or file range is stuck that way (the server or the network stopped taking it) keeps its
-  connection, and `close()`, an undeploy or `Vertx.close()` waits for it, until an idle timeout
-  (`HttpClientOptions.setIdleTimeout`) or the server closes it.
+- **A reset request can keep its connection, and closing waits for it** (Vert.x 5.2.3 and 5.2.4;
+  R1 and R4). Vert.x closes the connection of an HTTP/1.1 request reset while its bytes are still
+  queued only once they are written, and `HttpClient.close()` and `shutdown(timeout)` leave a
+  connection already closing alone. In this library, an upload that fails, or whose client is
+  closed, while a part or file range is stuck that way (the server or the network stopped taking
+  it) keeps its connection, and `close()`, an undeploy or `Vertx.close()` waits for it, until an
+  idle timeout (`HttpClientOptions.setIdleTimeout`) or the server closes it.
   - Reproducer (plain Vert.x 5.2.3, no library code, kept outside the repository): a
     `java.net.ServerSocket` that accepts and never reads, 64 KiB socket buffers, a `PUT` with
     `Content-Length: 8388608` written as eight 1 MiB buffers, then `request.reset()` or
@@ -1766,7 +1789,9 @@ part uploads. Design decisions (owner, 2026-11-22):
     `master` (`5.3.0-SNAPSHOT`, build `5.3.0-20261204.052759-124`), checked 2026-12-04: the
     reproducer gives the same output, and the code involved (`VertxConnection.writeClose`, its
     `ShutdownEvent` handling) is unchanged. A different bug from #6589 (fixed by PR #6597, which
-    that `5.2.4-SNAPSHOT` build already includes).
+    that `5.2.4-SNAPSHOT` build already includes). Still present in 5.2.4, released on 2026-12-09:
+    with `vertx-core` 5.2.4 from Maven Central, the reproducer gives the same outcomes on Java 11,
+    21 and 25 (2026-12-12).
   - In the library: no workaround. The docs require an idle timeout in production (the
     `close()` javadoc, the manual's "Transport options" and "Closing", the README's "Timeouts"
     and "Graceful shutdown"), AGENTS.md records the issue, and the stalled-server stub tests set a

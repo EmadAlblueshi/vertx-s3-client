@@ -682,10 +682,10 @@ when its `Vertx` instance is closed, in the same way: its uploads in progress ar
 the same 10 seconds, before its connections are closed.
 
 Set an idle timeout in production: it's what bounds a request whose server or network goes silent
-(see "Transport options"). Known issue (Vert.x 5.2.3): an upload that fails, or that closing cuts
-off, while the server or the network has stopped taking its data leaves its connection open until
-an idle timeout or the server closes it, and closing the client, undeploying its verticle or
-closing Vert.x waits for that.
+(see "Transport options"). Known issue (Vert.x 5.2.3 and 5.2.4): an upload that fails, or that
+closing cuts off, while the server or the network has stopped taking its data leaves its
+connection open until an idle timeout or the server closes it, and closing the client,
+undeploying its verticle or closing Vert.x waits for that.
 
 [source,$lang]
 ----
