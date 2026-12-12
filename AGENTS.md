@@ -87,9 +87,9 @@ revamp roadmap, phases and recorded decisions. Follow it; when it and this file 
 **Releases:** a version is published only once it passes the gates in the "1.0.0 release gates"
 section of [`docs/REVAMP_PLAN.md`](docs/REVAMP_PLAN.md). Release candidates are versioned
 `1.0.0-RC.N` and tagged `v1.0.0-RC.N` (owner decision, 2026-12-02): `1.0.0-RC.1` (Vert.x 5.2.3)
-was released on 2026-12-03. `1.0.0-RC.2` adds CopyObject on Vert.x 5.2.3, `1.0.0-RC.3` follows
-with the Vert.x 5.2.4 bump, the range metadata and `S3ClientException.isRequestSent()`, then
-`1.0.0` (owner decisions, 2026-12-04).
+was released on 2026-12-03, and `1.0.0-RC.2` (CopyObject, Vert.x 5.2.3) on 2026-12-11.
+`1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
+`S3ClientException.isRequestSent()`, then `1.0.0` (owner decisions, 2026-12-04).
 Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API change means a new RC.
 
 ## Tech stack

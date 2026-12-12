@@ -60,7 +60,11 @@ published before these gates pass, and the first published version is `1.0.0-RC.
   is that of the commit "Send streamed upload parts as the source's own chunks"; the release commit
   adds only the version. The 8-hour soak ran on the release commit itself, which was tagged once
   the soak passed (see "Phase 6 — release checklist").
-- `1.0.0-RC.2` adds CopyObject, on Vert.x 5.2.3, with its own soak (owner decision, 2026-12-04).
+- `1.0.0-RC.2` was released on 2026-12-11, on Vert.x 5.2.3, adding CopyObject (owner decision,
+  2026-12-04). Its code is that of the commit "Deliver an object stream's failure to the next
+  exception handler"; the release commit adds only the version. The 8-hour soak ran on the
+  release commit, which was tagged once the soak and the workflows had passed (see "Phase 6 —
+  release checklist").
 - `1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
   `S3ClientException.isRequestSent()`, with its own soak (owner decisions, 2026-12-04; see
   "Release sequence after 1.0.0-RC.1").
@@ -101,7 +105,8 @@ published before these gates pass, and the first published version is `1.0.0-RC.
    (owner decision, 2026-11-22).
 
 `1.0.0-RC.1` met gates 1 to 6 and was released on 2026-12-03 (see "Phase 6 — release checklist").
-Gate 6 rested on a local run of its code: the workflow hadn't run yet.
+Gate 6 rested on a local run of its code: the workflow hadn't run yet. `1.0.0-RC.2` met gates 1 to
+6 and was released on 2026-12-11, gate 6 through the `Ceph RGW` workflow on its release commit.
 
 **Gates for `1.0.0`:**
 
@@ -141,9 +146,9 @@ first, verified with `mvn verify`, committed by the owner, decisions recorded he
 7. Release `1.0.0-RC.1` once that soak passes, tagging the soaked commit, by the steps in "Phase 6 —
    release checklist": released on 2026-12-03.
 
-`1.0.0-RC.2` adds CopyObject on Vert.x 5.2.3, and `1.0.0-RC.3` follows with the Vert.x 5.2.4
-bump, the range metadata and `S3ClientException.isRequestSent()`, each with its own soak (owner
-decisions, 2026-12-04). `1.0.0` then waits for gates 7 and 8.
+`1.0.0-RC.2`, CopyObject on Vert.x 5.2.3, was released on 2026-12-11. `1.0.0-RC.3` follows with
+the Vert.x 5.2.4 bump, the range metadata and `S3ClientException.isRequestSent()`, with its own
+soak (owner decisions, 2026-12-04). `1.0.0` then waits for gates 7 and 8.
 
 **After 1.0.0:** an API compatibility check (japicmp or revapi) in CI.
 
@@ -989,6 +994,8 @@ part uploads. Design decisions (owner, 2026-11-22):
   pass on `master` before `v1.0.0-RC.2` is tagged (release checklist, step 4).
 - The workflow's first run, `Ceph RGW` #1, passed on 2026-12-03. It was dispatched on `master`, at
   the commit "Leave inline TLS key material out of S3ClientOptions.toJson()", after `1.0.0-RC.1`.
+- `Ceph RGW` #3 (run 48823191923) passed on 2026-12-11, dispatched on `master` at the commit
+  "Release 1.0.0-RC.2" before `v1.0.0-RC.2` was tagged: gate 6 for `1.0.0-RC.2`.
 
 ### Gate 5 — soak (owner decisions, 2026-11-26)
 - **Design**, approved as is:
@@ -1222,6 +1229,33 @@ part uploads. Design decisions (owner, 2026-11-22):
   - The recording (1.5 GiB, under the 2 GiB cap) kept the whole run. The owner archived the
     report, the recording and surefire's dumpstream. Surefire's "Corrupted channel" warning came
     from the recording's start-up message (see "Java Flight Recording").
+- **`1.0.0-RC.2`'s gate run: passed** (2026-12-05 11:01 to 19:01 UTC): the owner's 8-hour soak of
+  the commit "Release 1.0.0-RC.2" (CopyObject, on Vert.x 5.2.3), which meets gate 5 for
+  `1.0.0-RC.2`. Its workload copies too (see "Release sequence after 1.0.0-RC.1").
+  - Vert.x 5.2.3, Netty 4.2.20.Final, Temurin 25.0.5.1+2; Silo `RELEASE.2026-11-12T00-00-00Z`,
+    ready after 5 min 6 s; 20 cores, 125 GiB. The documented command with the recording.
+  - 3,049,211 operations, 239,140 of them copies, none with an unexpected outcome; 46 checkpoints
+    judged after 30 minutes of warm-up, no violation. Every limit held, rechecked from
+    `checkpoints.csv` and `samples.csv`:
+    - live heap 50.4 MiB at the baseline and 50.7 MiB at the end (+0.3 MiB, +0.0 MiB/h), at most
+      1.2 MiB above the baseline at any checkpoint;
+    - Netty direct memory 27.1 MiB at every checkpoint (27.1 to 57.1 MiB in the samples under
+      load) and JVM direct buffers 0.0 MiB, flat;
+    - threads 66 and other open files 163 at every checkpoint;
+    - at most 18 sockets under load and 15 connections at a checkpoint (the pools hold 28);
+    - nothing waiting or in flight at any checkpoint; no `CLOSE_WAIT`, open upload or leftover
+      object in either bucket; nothing left after closing; no leak report.
+  - Latency: p99 at most 312 ms, and max at most 1,048 ms, for every operation but the streamed
+    download (p50 19 ms, p99 4,194 ms, max 5,652 ms), the slow consumer explained in the
+    baseline. Copies: p50 28 ms, p99 220 ms, max 493 ms.
+  - Resident memory: 796 MiB at the first checkpoint, 878 MiB at the last. The peak was 930 MiB in
+    the recording's 1-second samples (927 MiB at the 99th percentile of the per-minute peaks),
+    against 896 and 889 MiB for `1.0.0-RC.1`. The kernel's high-water mark was 1,013 MiB
+    (`1.0.0-RC.1`: 902 MiB), reached between two samples, in the second that holds the two forced
+    full collections of the checkpoint at 5 h 50 min.
+  - The recording (1.5 GiB, under the 2 GiB cap) kept the whole run, and surefire wrote no
+    dumpstream: the recording's start-up message is off (see "Java Flight Recording"). The owner
+    archived the report and the recording.
 
 ### Streamed-upload part buffer (owner decisions, 2026-12-02)
 - **Finding** (the pre-bump baseline's recording):
@@ -1299,7 +1333,8 @@ part uploads. Design decisions (owner, 2026-11-22):
     workload.
   - Docs: a manual section, a compiling example, the README, AGENTS.md and this plan.
   - Release: the release commit, its 8-hour soak, the `Release dry run` and `Ceph RGW` workflows
-    on `master`, the tag `v1.0.0-RC.2`, then publishing.
+    on `master`, the tag `v1.0.0-RC.2`, then publishing. Released on 2026-12-11 (see "Phase 6 —
+    release checklist").
   - Status: design approved on 2026-12-04 (owner decision), with these choices:
     - A missing source or destination bucket is `404 NoSuchBucket`. Servers differ in which
       bucket the error names (Silo the missing one, Ceph RGW always the destination), so the
@@ -1817,18 +1852,36 @@ the concrete steps.
     - `Ceph RGW` #1, dispatched: the workflow's first run, the suites on JDK 21.
   - Signing and the snapshot deploy are thus proven with `actions/setup-java@v6`, which leaves the
     GPG passphrase out of `settings.xml`: maven-gpg-plugin reads `MAVEN_GPG_PASSPHRASE` itself.
-- [ ] Release `1.0.0-RC.2`, CopyObject on Vert.x 5.2.3 (owner decision, 2026-12-04), by steps 2
+- [x] Release `1.0.0-RC.2`, CopyObject on Vert.x 5.2.3 (owner decision, 2026-12-04), by steps 2
   to 7 above: the release commit, its 8-hour soak (gate 5), the `Ceph RGW` and `Release dry run`
   workflows on `master`, the tag `v1.0.0-RC.2`, publishing.
+
+  `1.0.0-RC.2` was released on 2026-12-11:
+  - The 8-hour soak ran on the commit "Release 1.0.0-RC.2" and passed on 2026-12-05 (see "Gate 5 —
+    soak"). `rc2-copy-object` was fast-forwarded into `master` on 2026-12-11.
+  - Before the tag, all three workflows passed on `master` at that commit:
+    - CI #192, on the push: the tests on JDK 11 and 21; the snapshot deploy job skipped its Maven
+      deploy, the version not being a snapshot.
+    - `Ceph RGW` #3 (run 48823191923), dispatched: gate 6.
+    - `Release dry run` #2 (run 48823373567), dispatched: it signed and bundled `1.0.0-RC.2`
+      without uploading it, and verified every staged signature.
+  - The tag `v1.0.0-RC.2` is on the commit "Release 1.0.0-RC.2". CI #193, on the tag, passed: the
+    tests, the tag check against the pom's version, and the release job, which signed, uploaded to
+    the Central Portal and waited for validation. That wait is where
+    `central-publishing-maven-plugin` 0.7.0 failed in `1.0.0-RC.1`; 0.12.0 passed it. The owner
+    published the deployment in the Central Portal; the GitHub release is a pre-release.
+  - Step 7 sets the pom back to `1.0.0-SNAPSHOT` in the commit that records this release; the
+    README keeps `1.0.0-RC.2`.
 - [ ] Release `1.0.0-RC.3` after the Vert.x 5.2.4 bump, the range metadata and
   `S3ClientException.isRequestSent()`, with its own 8-hour soak (gate 5), by steps 2 to 7 above.
 - [ ] Publish the generated manual (e.g. GitHub Pages, from `mvn -DskipTests package site`) and
   link it from the README's "Documentation" section instead of the manual's source.
 - [x] Gate 6 for `1.0.0-RC.1`: the Ceph suites green locally (2026-11-26, and 2026-12-02 on its
   code), which the gate allows; the `Ceph RGW` workflow hadn't run yet.
-- [ ] Gate 6 for `1.0.0-RC.2` (required for each release candidate): the `Ceph RGW` workflow is
+- [x] Gate 6 for `1.0.0-RC.2` (required for each release candidate): the `Ceph RGW` workflow is
   green on `master`. Its first run (#1) passed on 2026-12-03, on the commits after `1.0.0-RC.1`;
-  dispatch it again on the release commit before tagging `v1.0.0-RC.2` (step 4).
+  `Ceph RGW` #3 (run 48823191923) passed on the release commit on 2026-12-11, before
+  `v1.0.0-RC.2` was tagged (step 4).
 - [ ] Gate 7 (required for `1.0.0`, not for the release candidates): run the external profile
   against real Spaces, in both addressing styles:
   ```
