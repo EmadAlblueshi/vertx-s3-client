@@ -12,11 +12,15 @@ plus a presigner. **Not** a clone of the AWS SDK.
   2026-11-21): within a bucket and between buckets of the same account and region, objects up
   to 5 GiB, no UploadPartCopy; in `1.0.0-RC.2`. See "Release sequence after 1.0.0-RC.1"
   in [`docs/REVAMP_PLAN.md`](docs/REVAMP_PLAN.md).
-- Range metadata on object reads (owner decision, 2026-12-04): a range on every read path where
-  it makes sense, and the response's status, `Content-Range` and `Accept-Ranges` before the
-  body; in `1.0.0-RC.3`.
-- `S3ClientException.isRequestSent()` (owner decision, 2026-12-04): tells a failure where nothing
-  was sent from one whose outcome is unknown; in `1.0.0-RC.3`.
+- Range metadata on object reads (owner decisions, 2026-12-04 and 2026-12-11), in `1.0.0-RC.3`:
+  `S3ObjectMetadata` gains `statusCode`, `rangeStart`, `rangeEnd`, `objectSize` and
+  `acceptRanges`. `getObjectStream` sets all five, before the body; `headObject` sets only
+  `acceptRanges`. Only `getObjectStream` takes a range, as since `1.0.0-RC.1`: no new options
+  class or overload, and no range on `headObject`.
+- `S3ClientException.isOutcomeUnknown()` (owner decisions, 2026-12-04 and 2026-12-11), in
+  `1.0.0-RC.3`: `true` only when a request that could change stored state was sent and its result
+  wasn't read; `false` for argument errors, a closed client, failures before sending, aborted
+  uploads (nothing stored) and read failures.
 - `putObject` from a stream or file. Multipart is used internally, only when required, through
   the same operations as the public multipart API below.
 - Multipart uploads of large files uploaded directly by browser and mobile clients (owner
@@ -38,7 +42,8 @@ plus a presigner. **Not** a clone of the AWS SDK.
   breaking anything, if the owner asks. CopyObject, dropped the same day, returns in
   `1.0.0-RC.2` (owner decision, 2026-12-04).
 - Deferred to `1.1.0` (owner decision, 2026-12-04): conditional reads (`If-Match`,
-  `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`).
+  `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`). A ranged `getObject`
+  goes there too, through `S3GetObjectOptions` with the conditions (owner decision, 2026-12-11).
 
 **Non-goals** (never add unless the owner explicitly asks): a public server-side `uploadPart`,
 ACLs, bucket policies, lifecycle, versioning, tagging, SSE/encryption options, object lock,
@@ -59,8 +64,8 @@ Every change is checked against these. A violation is a bug, however old, fixed 
   a recorded known issue.
 - **R2. Every failure tells the truth:** not stored, stored or unknown, never confused;
   distinguishable without parsing a message; the docs say how to resolve unknown. Today only an
-  `S3ClientException`'s message tells "nothing was sent" from "unknown":
-  `S3ClientException.isRequestSent()` closes that remaining gap in `1.0.0-RC.3`.
+  `S3ClientException`'s message tells "not stored" from "unknown":
+  `S3ClientException.isOutcomeUnknown()` closes that remaining gap in `1.0.0-RC.3`.
 - **R3. Every message follows its delivery guarantee:** not applicable (the library delivers no
   messages).
 - **R4. Every resource is released:** connections, streams, file handles, buffers, timers and
@@ -89,14 +94,18 @@ section of [`docs/REVAMP_PLAN.md`](docs/REVAMP_PLAN.md). Release candidates are 
 `1.0.0-RC.N` and tagged `v1.0.0-RC.N` (owner decision, 2026-12-02): `1.0.0-RC.1` (Vert.x 5.2.3)
 was released on 2026-12-03, and `1.0.0-RC.2` (CopyObject, Vert.x 5.2.3) on 2026-12-11.
 `1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
-`S3ClientException.isRequestSent()`, then `1.0.0` (owner decisions, 2026-12-04).
+`S3ClientException.isOutcomeUnknown()`, then `1.0.0` (owner decisions, 2026-12-04 and
+2026-12-11).
 Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API change means a new RC.
 
 ## Tech stack
 - Maven, single module.
 - **Java:** main and test code both compile with `--release 11` (the Vert.x 5 baseline;
   `maven.compiler.release` 11, no `testRelease`). The full suite runs on JDK 21.
-- **Vert.x 5.2.x, pinned to an exact version** in the pom (currently 5.2.3). Transport is
+- **Vert.x 5.2.x, pinned to an exact version** in the pom (currently 5.2.3). For `1.0.0-RC.3` it
+  is exactly 5.2.4 GA from Maven Central (owner decision, 2026-12-11): no snapshot, CR or milestone
+  anywhere in the build, every `io.vertx` and Netty artifact a release version, and no Vert.x or
+  Netty override in the pom unless the owner is shown why it's needed. Transport is
   `io.vertx.core.http.HttpClient`. No WebClient.
 - **`vertx-core` is the only runtime dependency.** XML uses JDK StAX (`java.xml`); no Jackson
   XML, no other libraries. Its own logging module, `vertx-core-logging`, comes with it: the module

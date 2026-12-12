@@ -11,9 +11,15 @@ plus a presigner. **Not** a clone of the AWS SDK.
 - CopyObject in a single request (owner decision, 2026-12-04, reversing its drop of
   2026-11-21): within a bucket and between buckets of the same account and region, objects up
   to 5 GiB, no UploadPartCopy; in `1.0.0-RC.2`. See "Release sequence after 1.0.0-RC.1".
-- Range metadata on object reads (owner decision, 2026-12-04): a range on every read path where
-  it makes sense, and the response's status, `Content-Range` and `Accept-Ranges` before the
-  body; in `1.0.0-RC.3`.
+- Range metadata on object reads (owner decisions, 2026-12-04 and 2026-12-11), in `1.0.0-RC.3`:
+  `S3ObjectMetadata` gains `statusCode`, `rangeStart`, `rangeEnd`, `objectSize` and
+  `acceptRanges`. `getObjectStream` sets all five, before the body; `headObject` sets only
+  `acceptRanges`. Only `getObjectStream` takes a range, as since `1.0.0-RC.1`: no new options
+  class or overload, and no range on `headObject`.
+- `S3ClientException.isOutcomeUnknown()` (owner decisions, 2026-12-04 and 2026-12-11), in
+  `1.0.0-RC.3`: `true` only when a request that could change stored state was sent and its result
+  wasn't read; `false` for argument errors, a closed client, failures before sending, aborted
+  uploads (nothing stored) and read failures.
 - `putObject` from a stream or file. Multipart is used internally, only when required, through
   the same operations as the public multipart API below.
 - Multipart uploads of large files uploaded directly by browser and mobile clients (owner
@@ -35,7 +41,8 @@ plus a presigner. **Not** a clone of the AWS SDK.
   breaking anything, if the owner asks. CopyObject, dropped the same day, returns in
   `1.0.0-RC.2` (owner decision, 2026-12-04).
 - Deferred to `1.1.0` (owner decision, 2026-12-04): conditional reads (`If-Match`,
-  `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`).
+  `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`). A ranged `getObject`
+  goes there too, through `S3GetObjectOptions` with the conditions (owner decision, 2026-12-11).
 
 **Non-goals** (never add unless the owner explicitly asks): a public server-side `uploadPart`,
 ACLs, bucket policies, lifecycle, versioning, tagging, SSE/encryption options, object lock,
@@ -66,8 +73,8 @@ published before these gates pass, and the first published version is `1.0.0-RC.
   release commit, which was tagged once the soak and the workflows had passed (see "Phase 6 —
   release checklist").
 - `1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
-  `S3ClientException.isRequestSent()`, with its own soak (owner decisions, 2026-12-04; see
-  "Release sequence after 1.0.0-RC.1").
+  `S3ClientException.isOutcomeUnknown()`, with its own soak (owner decisions, 2026-12-04 and
+  2026-12-11; see "Release sequence after 1.0.0-RC.1").
 - Maven orders the versions as intended: `1.0.0-RC.1` < `1.0.0-RC.2` < `1.0.0-RC.10` <
   `1.0.0-SNAPSHOT` < `1.0.0` (checked with Maven 3.10.2's `ComparableVersion`).
 
@@ -147,15 +154,16 @@ first, verified with `mvn verify`, committed by the owner, decisions recorded he
    release checklist": released on 2026-12-03.
 
 `1.0.0-RC.2`, CopyObject on Vert.x 5.2.3, was released on 2026-12-11. `1.0.0-RC.3` follows with
-the Vert.x 5.2.4 bump, the range metadata and `S3ClientException.isRequestSent()`, with its own
-soak (owner decisions, 2026-12-04). `1.0.0` then waits for gates 7 and 8.
+the Vert.x 5.2.4 bump, the range metadata and `S3ClientException.isOutcomeUnknown()`, with its
+own soak (owner decisions, 2026-12-04 and 2026-12-11). `1.0.0` then waits for gates 7 and 8.
 
 **After 1.0.0:** an API compatibility check (japicmp or revapi) in CI.
 
 **1.1.0 candidates:**
 - Conditional reads: `If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since`
   on `getObject`, `getObjectStream` and `headObject`, and `If-Range` on ranged reads (owner
-  decision, 2026-12-04; see "Release sequence after 1.0.0-RC.1").
+  decision, 2026-12-04; see "Release sequence after 1.0.0-RC.1"). A ranged `getObject` comes
+  with them, through `S3GetObjectOptions` (owner decision, 2026-12-11).
 - `FileUpload` hashing a range over plain HTTP copies every chunk (`chunk.getBytes()`); the
   reused array `StreamingUpload` hashes through would avoid it. HTTP only: production uses
   HTTPS, which hashes nothing (owner decision, 2026-12-02).
@@ -1308,9 +1316,10 @@ part uploads. Design decisions (owner, 2026-11-22):
 
 ### Release sequence after 1.0.0-RC.1 (owner decisions, 2026-12-04)
 - **Sequence:** `1.0.0-RC.2` adds CopyObject, on Vert.x 5.2.3. `1.0.0-RC.3` follows with the
-  Vert.x 5.2.4 bump, the range metadata and `S3ClientException.isRequestSent()`. Conditional
-  reads go to `1.1.0`. Each release candidate changes the public API, and gets its own 8-hour
-  soak (gate 5) and the steps of "Phase 6 — release checklist".
+  Vert.x 5.2.4 bump, the range metadata and `S3ClientException.isOutcomeUnknown()` (named
+  `isRequestSent()` until 2026-12-11, see below). Conditional reads go to `1.1.0`. Each release
+  candidate changes the public API, and gets its own 8-hour soak (gate 5) and the steps of
+  "Phase 6 — release checklist".
 - **How it came about:** ranged, conditional object reads were first made an exception to the
   feature freeze for `1.0.0-RC.2` (important and urgent). CopyObject, another exception, then
   came first, and the reads were split: the range metadata into `1.0.0-RC.3`, the conditions
@@ -1370,8 +1379,8 @@ part uploads. Design decisions (owner, 2026-11-22):
     goes on, and counts as unknown. An `S3ClientException` from an argument check or a closed
     client means nothing was sent; any other (connection lost, idle timeout, client closed
     mid-request, unreadable result) means the outcome is unknown. Today only the message tells
-    these two kinds of `S3ClientException` apart; `S3ClientException.isRequestSent()` fixes that
-    for the whole library in `1.0.0-RC.3` (see below).
+    these two kinds of `S3ClientException` apart; `S3ClientException.isOutcomeUnknown()` fixes
+    that for the whole library in `1.0.0-RC.3` (see below).
   - **Every resource is released (R4):** a copy sends no body and holds only a pooled connection.
     Every response, success or error, is read to its end and its connection goes back to the pool,
     open; close, undeploy and connection loss close it. One request leaves no server-side state
@@ -1588,12 +1597,30 @@ part uploads. Design decisions (owner, 2026-11-22):
     committed) matched them exactly: without the fix, the 22 of 60 tests in five runs where the
     close came first were the 22 that hung; with the fix, 34 of 120 in ten runs saw the close
     first, and all passed.
-- **`S3ClientException.isRequestSent()`, `1.0.0-RC.3`** (owner decision, 2026-12-04): an
-  `S3ClientException` means either that nothing was sent (an argument check, a closed client) or
-  that the request was sent and the outcome is unknown (a lost connection, an idle timeout, a
-  close during the request, an unreadable result). Only its message tells which today, for every
-  operation: an R2 gap for the whole library, not only CopyObject. `isRequestSent()` tells them
-  apart. It is additive, so it goes into `1.0.0-RC.3`, before `1.0.0`, not into `1.0.0-RC.2`.
+- **`S3ClientException.isOutcomeUnknown()`, `1.0.0-RC.3`** (owner decisions, 2026-12-04 and
+  2026-12-11): an `S3ClientException` means either that nothing was stored (an argument check, a
+  closed client) or, for a request that could change stored state, that the outcome is unknown
+  (a lost connection, an idle timeout, a close during the request, an unreadable result). Only
+  its message tells which today, for every operation: an R2 gap for the whole library, not only
+  CopyObject. It is additive, so it goes into `1.0.0-RC.3`, before `1.0.0`, not into
+  `1.0.0-RC.2`.
+  - Renamed before it shipped: it was `isRequestSent()` until 2026-12-11. Its meaning ("nothing
+    that could change what is stored reached the server") contradicted that name: an aborted
+    `putFile` sends parts, yet would have reported `false`.
+  - `true` only when a request that could change stored state was sent and its result wasn't
+    read; `false` for argument errors, a closed client, failures before sending, aborted uploads
+    (nothing stored) and read failures. For `putObject(ReadStream)` and `putFile`, only a sent
+    PutObject or CompleteMultipartUpload can make the outcome unknown.
+  - The constructor `S3ClientException(String message, Throwable cause)` stays, with the
+    conservative default: `isOutcomeUnknown()` is `true`. Two public static factories set it:
+    `S3ClientException.outcomeUnknown(String message, Throwable cause)` (`true`) and
+    `S3ClientException.outcomeKnown(String message, Throwable cause)` (`false`). The library
+    builds every `S3ClientException` it throws through them, never with a constructor, and an
+    impl guard test enforces that (owner decision, 2026-12-12). Factories, not a constructor
+    `S3ClientException(String, Throwable, boolean)`: `VertxException`'s public constructor of
+    that shape, and `S3Exception`'s protected one, take a `noStackTrace` flag, so the same shape
+    with another meaning would be a trap the compiler can't catch. The transport counts a
+    request as sent once it starts writing it.
 - **The stalled-server stub, `1.0.0-RC.3`** (owner decision, 2026-12-04): on Vert.x 5.2.3 a
   paused HTTP server drops a paused request's pooled body buffers unreleased when the connection
   closes (Vert.x issue #6589, fixed by PR #6597, merged into the `5.2` branch on 2026-11-26 for
@@ -1608,7 +1635,10 @@ part uploads. Design decisions (owner, 2026-11-22):
 - **`S3Client.create` on a closed `Vertx`, `1.0.0-RC.3`** (owner decision, 2026-12-05): it throws
   Vert.x's raw `RejectedExecutionException` ("event executor terminated"), as it already did in
   `1.0.0-RC.1` (checked in a scratch copy, before and after the `HttpClient`'s own scope). It
-  should fail with a clear `IllegalStateException` instead.
+  should fail with a clear `IllegalStateException` instead. Design (2026-12-11): the message
+  "The Vert.x instance is closed", with Vert.x's `RejectedExecutionException` as the cause,
+  leaving nothing registered or open; the `@throws` javadoc of `S3Client.create` adds the case,
+  and a test covers it.
 - **Range metadata, `1.0.0-RC.3`, and conditional reads, `1.1.0`:** a service that relays HTTP
   range requests for a large object in a private bucket (for example a video read with seeking)
   needs a range on every read path, the response's range metadata before the body, and
@@ -1616,9 +1646,10 @@ part uploads. Design decisions (owner, 2026-11-22):
   stay short-lived can't serve a read that outlasts it.
   - `1.0.0-RC.3`, with the Vert.x 5.2.4 bump: ranges (`bytes=first-last`, `bytes=first-`,
     `bytes=-suffix`, one per request) validated before any request, on `getObjectStream` and,
-    where it makes sense, the buffered `getObject`; the status (`200`, `206`), `Content-Range`
-    (start, end, total), length, type, ETag, `Last-Modified` and `Accept-Ranges` before the body
-    is read; a `416` distinguishable without parsing messages.
+    where it makes sense, the buffered `getObject` (not in `1.0.0-RC.3`: see the status below);
+    the status (`200`, `206`), `Content-Range` (start, end, total), length, type, ETag,
+    `Last-Modified` and `Accept-Ranges` before the body is read; a `416` distinguishable without
+    parsing messages.
   - Also in `1.0.0-RC.3`: a read whose consumer disconnects is released and leaks nothing, and
     the docs say whether its connection is reused or closed; no total-request timeout cuts a
     multi-GB read, while an idle timeout still ends a stalled one; confirm that a presigned GET
@@ -1629,8 +1660,90 @@ part uploads. Design decisions (owner, 2026-11-22):
     `getObject`, `getObjectStream` and `headObject`, and `If-Range` on ranged reads, as S3
     defines them; `304`, `412` and an object changed between ranges distinguishable without
     parsing messages.
-  - Status: a design covering both was proposed on 2026-12-04. It is revisited for `1.0.0-RC.3`
-    once `1.0.0-RC.2` is released.
+  - Status: a design covering both was proposed on 2026-12-04. It was revisited for
+    `1.0.0-RC.3` once `1.0.0-RC.2` was released: the owner decided its open points on
+    2026-12-11, and the rest is as proposed that day.
+    - No ranged buffered read in `1.0.0-RC.3`: no new options class and no new overload (the
+      scope of 2026-12-04). A ranged `getObject` goes to `1.1.0`, through `S3GetObjectOptions`
+      with the conditions. Only `getObjectStream(bucket, key, range)` takes a range, as since
+      `1.0.0-RC.1` (owner decision, 2026-12-11).
+    - `S3ObjectMetadata` gains `statusCode` (`200` or `206`), `rangeStart` and `rangeEnd` (a
+      `206`'s `Content-Range`, inclusive), `objectSize` (a `206`'s total length, otherwise the
+      `Content-Length`) and `acceptRanges` (the `Accept-Ranges` value, or `null`); the names
+      are the owner's decision of 2026-12-11. The numbers are `-1` where unknown or not set, and
+      `contentLength` stays the length of this body. `getObjectStream` sets all five before the
+      body, with a range or without.
+    - No `HEAD` with a range in `1.0.0-RC.3`: `headObject` sets only `acceptRanges`, and its
+      size stays `contentLength` (owner decision, 2026-12-11).
+    - Every `206` is checked (owner decision, 2026-12-11); otherwise the read fails with an
+      `S3ClientException` and the response is cancelled:
+      - `Content-Range` reads `bytes a-b/size` with `a ≤ b < size`, or `bytes a-b/*` with
+        `a ≤ b`, which RFC 9110 allows: `objectSize` is then `-1`, which the property documents
+        as unknown;
+      - `Content-Length` equals `b - a + 1`;
+      - the range is the one S3 should return for the request, after its clamping. With
+        `bytes a-b/*`, that is what the request alone fixes: `a` for `bytes=first-` and
+        `bytes=first-last`, `b` at most `last`, and at most `suffix` bytes for `bytes=-suffix`.
+    - A `200` answer to a ranged request is passed on: `statusCode` is `200`, and the body is the
+      whole object, which a relay may serve as is (RFC 9110 lets a server ignore `Range`).
+    - A `416` stays an `S3ServiceException` with status `416` and code `InvalidRange`. Silo's
+      details carry `ActualObjectSize` and `RangeRequested`, Ceph RGW's nothing, and neither
+      server sends `Content-Range: bytes */size` (probe, 2026-12-04).
+    - The range unit becomes case-insensitive, as RFC 9110 defines it, and the range is sent in
+      canonical form: `Bytes=0-9` goes out as `bytes=0-9` (Silo answers `Bytes=0-9` with the
+      whole object, Ceph RGW with the range).
+- **Vert.x 5.2.4 for `1.0.0-RC.3`** (owner decisions, 2026-12-11):
+  - Exactly 5.2.4, for this release candidate: it must match the Vert.x version of another
+    library that a consumer pins together with this one.
+  - 5.2.4 GA from Maven Central only: no snapshot, CR or milestone anywhere in the build. Every
+    `io.vertx` and Netty artifact resolves to a release version, and the pom overrides neither
+    Vert.x nor Netty unless the owner is shown why it's needed. The bump's report includes the
+    output of `mvn dependency:tree | grep -E "io.vertx|netty"`.
+  - Checked on 2026-12-11: 5.2.4 was tagged and published to Maven Central on 2026-12-09, and
+    its BOM manages Netty 4.2.22.Final (5.2.3's: 4.2.20.Final). The tag contains PR #6597, the
+    fix for #6589 (see "Known issues"). #6614 is still open, and 5.2.4 leaves
+    `VertxConnection.writeClose` unchanged.
+- **`1.0.0-RC.3`, order of work** (2026-12-11). Each step is shown to the owner as a diff first,
+  verified with `mvn verify` on JDK 25, 21 and 11 and the release dry run, and committed by the
+  owner:
+  1. This record.
+  2. The bump to Vert.x 5.2.4 (see above), with the re-check of every internal API that
+     AGENTS.md requires on a bump, the #6614 reproducer run again on 5.2.4 outside the
+     repository, and the Ceph suites run locally.
+  3. The stalled-server stub and the read-ahead known issue. Both stalled servers
+     (`StreamingUploadStubTest.stalledServer`, and the one in
+     `TransportStubTest.streamedRequestResetWithBytesQueuedIsClosedByTheIdleTimeout`) go back to
+     a paused Vert.x HTTP server, keeping their 1 s idle timeout for #6614. A new stub test
+     closes the connection of a paused object stream while body data is queued for it, without
+     relying on timing. Run on 5.2.3 as a control, these tests must report leaks; on 5.2.4,
+     none. Then the docs' notes and the AGENTS.md entry go, and the "Known issues" entry moves
+     to "Fixed known issues".
+  4. `S3Client.create` on a closed `Vertx` (see above).
+  5. `S3ClientException.isOutcomeUnknown()` (see above), with the R2 wording of AGENTS.md, the
+     javadoc and the manual.
+  6. The range metadata: the API, the `206` checks, and the unit, stub and context tests.
+  7. Integration tests on Silo, Silo-TLS, Ceph, Ceph-TLS and External: every range form on
+     `getObjectStream` with its metadata, clamped ends, a `416`, a cancel mid-range with a pool
+     of one, and `headObject`'s `acceptRanges`. A suffix range on an empty object (`bytes=-1`)
+     is an explicit expectation per backend: Silo answers `206` with a malformed
+     `Content-Range: bytes 0--1/0` (an `S3ClientException`), Ceph RGW `416`. A presigned GET
+     with each range form, with a `416`, and with overrides plus `Range`: the presigner signs
+     only `host`, so `Range` stays unsigned.
+  8. The soak: ranged reads in every form check their metadata, a cancel mid-range joins the
+     workload, and every `S3ClientException` it expects (a cancel, a read over the cap, an
+     invalid key) reports `isOutcomeUnknown()` `false`. The thresholds don't change.
+  9. The docs: a manual section with a compiling example that relays a `Range` request to an
+     `HttpServerResponse` (status, `Content-Range`, `Accept-Ranges`, `Content-Length`,
+     backpressure, cancel on disconnect, `416`); whether each outcome's connection is reused or
+     closed; how to resolve an unknown outcome with `isOutcomeUnknown()`; the README, AGENTS.md
+     and this plan. The README's memory guidance is raised from the measured peaks, not only
+     its figures (owner decision, 2026-12-11): `1.0.0-RC.2`'s soak reached a kernel high-water
+     mark of 1,013 MiB with `-Xmx512m`, so a container sized by the README's rule, 512 MiB above
+     the heap's maximum, would have had 11 MiB to spare.
+  10. The release commit and its 15-minute validation soak; then the owner's 8-hour soak
+      (gate 5), the `Ceph RGW` and `Release dry run` workflows on `master`, and the release note
+      (see "Phase 6 — release checklist"). The tag, its push and publishing wait for the
+      owner's explicit go-ahead.
 
 ### Known issues (owner decision, 2026-12-04)
 - **A reset request can keep its connection, and closing waits for it** (Vert.x 5.2.3; R1 and
@@ -1873,7 +1986,12 @@ the concrete steps.
   - Step 7 sets the pom back to `1.0.0-SNAPSHOT` in the commit that records this release; the
     README keeps `1.0.0-RC.2`.
 - [ ] Release `1.0.0-RC.3` after the Vert.x 5.2.4 bump, the range metadata and
-  `S3ClientException.isRequestSent()`, with its own 8-hour soak (gate 5), by steps 2 to 7 above.
+  `S3ClientException.isOutcomeUnknown()`, with its own 8-hour soak (gate 5), by steps 2 to 7
+  above (see "Release sequence after 1.0.0-RC.1"). Owner decisions, 2026-12-11:
+  - The tag, its push and publishing wait for the owner's explicit go-ahead.
+  - When `1.0.0-RC.3` is ready to tag, the owner gets a short release note: the tag, the Maven
+    coordinates, the Vert.x and Java versions, the changes since `1.0.0-RC.2`, and the known
+    issues (Vert.x #6614, while it is open upstream).
 - [ ] Publish the generated manual (e.g. GitHub Pages, from `mvn -DskipTests package site`) and
   link it from the README's "Documentation" section instead of the manual's source.
 - [x] Gate 6 for `1.0.0-RC.1`: the Ceph suites green locally (2026-11-26, and 2026-12-02 on its
