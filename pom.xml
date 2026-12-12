@@ -356,11 +356,11 @@
   </reporting>
 
   <profiles>
-    <!-- JDK 11: virtual threads unavailable; only exclude the virtual-thread tests -->
+    <!-- JDK 11 to 20: virtual threads unavailable; only exclude the virtual-thread tests -->
     <profile>
       <id>java11</id>
       <activation>
-        <jdk>11</jdk>
+        <jdk>[11,21)</jdk>
       </activation>
       <properties>
         <excludedGroups>virtual-threads</excludedGroups>

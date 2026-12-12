@@ -462,6 +462,8 @@ In effect this is a greenfield rewrite in the new package. Delete the old packag
 ## Recorded decisions (2026-11-20) — supersede the questions below
 1. Coordinates: `io.github.emadalblueshi:vertx-s3-client`, package/module `io.github.emadalblueshi.vertx.s3`.
 2. Java: main **and test** code compile with `--release 11` (no `testRelease`). The JDK 21 CI job runs the full suite including `@Tag("virtual-threads")`. A `java11` profile auto-activates on JDK 11 and only excludes that tag.
+   *(Since 2026-12-12, CI tests JDK 11, 17, 21 and 25, and the profile activates on JDK 11 to 20;
+   see "Release sequence after 1.0.0-RC.1".)*
 3. `ContextInternal`/`PromiseInternal`/close hooks are allowed only in `impl` packages. Vert.x is pinned, and internal usage is re-verified on every upgrade.
 4. **Payload signing (revised 2026-11-20, Option A; originally configurable via `S3PayloadSigning`):** not configurable, the endpoint scheme decides. HTTPS: `UNSIGNED-PAYLOAD` for every request. HTTP: always signed with SHA-256; buffers above a fixed internal 256 KiB threshold are hashed via `executeBlocking`, and upload parts incrementally. Both halves are tested against Silo.
 5. Single Maven module.
@@ -624,6 +626,8 @@ Steps 1 and 2 land as **one change**. Once web-client and Jackson are removed th
 1. Build: new coordinates, Vert.x 5.2.3, junit-bom 5.14.4 before `vertx-dependencies`, Testcontainers 2.0.5, `--release 11`, codegen + docgen via `annotationProcessorPaths`, remove web-client and Jackson, `java11` surefire profile.
 2. Package skeleton `io.github.emadalblueshi.vertx.s3` (+ `module-info`, + docgen-ready `package-info`). The old package is deleted in the same change.
 3. CI: two jobs (JDK 21 full suite, JDK 11 without the `virtual-threads` tag).
+   *(Since 2026-12-12, one test matrix: JDK 11, 17, 21 and 25; see "Release sequence after
+   1.0.0-RC.1".)*
 4. Test certificate + MinIO Testcontainers setup.
 5. Context-test harness (event-loop, worker, virtual-thread verticles) before any client code.
 
@@ -645,7 +649,11 @@ Steps 1 and 2 land as **one change**. Once web-client and Jackson are removed th
 - **Pin Vert.x** to an exact version (5.2.3). The only runtime dependency is `vertx-core`. Remove `vertx-web-client` and Jackson (databind, dataformat-xml, jsr310). **Keep docgen**: `vertx-docgen-processor`/`-api` at the BOM-managed 0.9.9.
 - **Compiler:** `maven.compiler.release=11` for main and test. Codegen and docgen processors run via `annotationProcessorPaths`, replacing maven-processor-plugin. The processors are listed explicitly, because the docgen processor jar has no `META-INF/services` entry.
 - **Surefire:** a `java11` profile (`<activation><jdk>11</jdk></activation>`) sets `excludedGroups=virtual-threads`, and nothing else.
+  *(Since 2026-12-12 it activates on JDK 11 to 20, `<jdk>[11,21)</jdk>`; see "Release sequence
+  after 1.0.0-RC.1".)*
 - **CI:** two jobs. JDK 21 runs `mvn -B verify` (full suite). JDK 11 runs `mvn -B verify` (the profile excludes the VT tag). No `-Dapi.version` anywhere. The Deploy/Release jobs and other CI settings stay as they are.
+  *(Since 2026-12-12, one test matrix: JDK 11, 17, 21 and 25; the Deploy and Release jobs stay
+  on JDK 11; see "Release sequence after 1.0.0-RC.1".)*
 - **TLS test fixture:** a committed self-signed certificate and key under `src/test/resources`, named as test-only (e.g. `test-only-minio-selfsigned.{crt,key}`), with a long expiry (~100 years) and SANs `localhost` and `127.0.0.1`. It's mounted into the Silo container for the HTTPS half of the payload-signing matrix.
 - The context-test harness (event-loop, worker and virtual-thread verticle fixtures plus an `assertSameContext` helper) is built first, with the VT fixture tagged `virtual-threads`.
 
@@ -1704,6 +1712,22 @@ part uploads. Design decisions (owner, 2026-11-22):
     application bounds Netty's event-loop task queue and the queue is full, creating a client off
     the context it captures while its owner's close already waits for it makes `create` throw
     Vert.x's `RejectedExecutionException`, and that close never completes.
+- **CI on every LTS from the baseline, `1.0.0-RC.3`** (owner decision, 2026-12-12): the test
+  matrix becomes JDK 11, 17, 21 and 25 (it was 11 and 21), with `fail-fast: false`. The Deploy
+  and Release jobs and the "Release dry run" workflow stay on JDK 11, and the Ceph RGW job on
+  JDK 21. JDK 17 has no virtual threads (final in JDK 21), so the `java11` profile, which only
+  excludes the `virtual-threads` tag, activates on JDK 11 to 20 (`<jdk>[11,21)</jdk>`, a range
+  as Maven's profile documentation describes) instead of on JDK 11 alone. `actions/setup-java@v6`
+  supports `temurin` and major versions such as `17` (its README), and Adoptium lists 11, 17, 21
+  and 25 among Temurin's LTS releases (checked 2026-12-12). From this step on, each step's local
+  verification adds JDK 17: `mvn verify` on JDK 25, 21, 17 and 11, and the release dry run.
+  - Done on 2026-12-12 (after step 4 below): `mvn verify` runs 1195 tests on JDK 17, the same
+    per class as on JDK 11, and 1264 on JDK 25 and 21 (205 skipped on each), with no leak report.
+    Maven's debug log shows surefire's `excludedGroups` set to `virtual-threads` on JDK 17 and 11
+    only, and only the `java11` profile sets it. With the previous `<jdk>11</jdk>` (a scratch
+    control), the profile doesn't activate on JDK 17, and every test tagged `virtual-threads`
+    fails there (the seven tagged methods, and both tagged classes as a whole) with "This Java
+    runtime does not support virtual threads".
 - **Range metadata, `1.0.0-RC.3`, and conditional reads, `1.1.0`:** a service that relays HTTP
   range requests for a large object in a private bucket (for example a video read with seeking)
   needs a range on every read path, the response's range metadata before the body, and
@@ -1788,8 +1812,8 @@ part uploads. Design decisions (owner, 2026-11-22):
     3.7.0, unchanged since `1.0.0-RC.1`. The plugins' versions are reviewed after `1.0.0` (see
     "After 1.0.0").
 - **`1.0.0-RC.3`, order of work** (2026-12-11). Each step is shown to the owner as a diff first,
-  verified with `mvn verify` on JDK 25, 21 and 11 and the release dry run, and committed by the
-  owner:
+  verified with `mvn verify` on JDK 25, 21, 17 and 11 and the release dry run (JDK 17 from the CI
+  change after step 4 on; owner decision, 2026-12-12), and committed by the owner:
   1. This record.
   2. The bump to Vert.x 5.2.4 (see above), with the re-check of every internal API that
      AGENTS.md requires on a bump, the #6614 reproducer run again on 5.2.4 outside the
@@ -1802,7 +1826,8 @@ part uploads. Design decisions (owner, 2026-11-22):
      relying on timing. Run on 5.2.3 as a control, these tests must report leaks; on 5.2.4,
      none. Then the docs' notes and the AGENTS.md entry go, and the "Known issues" entry moves
      to "Fixed known issues".
-  4. `S3Client.create` on a closed `Vertx` (see above).
+  4. `S3Client.create` on a closed `Vertx` (see above). Then, as a separate small step, CI on
+     every LTS from the baseline (see above).
   5. `S3ClientException.isOutcomeUnknown()` (see above), with the R2 wording of AGENTS.md, the
      javadoc and the manual.
   6. The range metadata: the API, the `206` checks, and the unit, stub and context tests.

@@ -101,7 +101,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
 ## Tech stack
 - Maven, single module.
 - **Java:** main and test code both compile with `--release 11` (the Vert.x 5 baseline;
-  `maven.compiler.release` 11, no `testRelease`). The full suite runs on JDK 21.
+  `maven.compiler.release` 11, no `testRelease`). The full suite runs on JDK 21 and 25, and
+  without the virtual-thread tests on JDK 11 and 17 (see "CI").
 - **Vert.x 5.2.x, pinned to an exact version** in the pom (currently 5.2.4). For `1.0.0-RC.3` it
   is exactly 5.2.4 GA from Maven Central (owner decisions, 2026-12-11 and 2026-12-12): no
   snapshot, CR, milestone, alpha or beta version among the library's dependencies in any scope
@@ -180,7 +181,9 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   decision, 2026-12-02), and the clean-up after `1.0.0-RC.1` (owner decision, 2026-12-03):
   `central-publishing-maven-plugin` 0.12.0, and in CI `actions/checkout@v7` and
   `actions/setup-java@v6`, releases from `v*` tags only, checked against the pom's version, job
-  names without "OSSRH", and the "Release dry run" workflow (see "CI").
+  names without "OSSRH", and the "Release dry run" workflow (see "CI"); and the CI test matrix on
+  every LTS from the baseline, with the `java11` profile active on JDK 11 to 20 (owner decision,
+  2026-12-12).
 - Tests read a thread's allocated bytes through `com.sun.management`, and the module reads
   neither management module: the test compile adds `--add-modules jdk.management` and
   `--add-reads io.github.emadalblueshi.vertx.s3=java.management,jdk.management`, and surefire's
@@ -192,9 +195,10 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
 
 ## Commands
 - Compile: `mvn -q -DskipTests compile`
-- Full suite (JDK 21, needs Docker): `mvn verify`
-- JDK 11 check: `mvn verify` on JDK 11. The `java11` profile auto-activates and only excludes
-  the `virtual-threads` tag; it changes nothing else.
+- Full suite (JDK 21 or 25, needs Docker): `mvn verify`
+- JDK 11 and 17 checks: `mvn verify` on JDK 11 or 17. The `java11` profile auto-activates on
+  JDK 11 to 20 (`<jdk>[11,21)</jdk>`; virtual threads are final in JDK 21) and only excludes the
+  `virtual-threads` tag; it changes nothing else.
 - Single test: `mvn test -Dtest=ClassName#method`
 - External backend profile (opt-in, run locally by the owner; no CI job): set `S3_ENDPOINT`,
   `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, then
@@ -648,7 +652,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   assert only what holds in every order: `collect`, `pipeTo` and `pipe().to` fail with an
   `S3ClientException`, on the caller's context. A test that asserts only what holds in every order
   is deterministic.
-- Virtual-thread tests are tagged `@Tag("virtual-threads")`. They are excluded only in the JDK 11 job.
+- Virtual-thread tests are tagged `@Tag("virtual-threads")`. The `java11` profile excludes them on
+  JDK 11 to 20, which in CI means JDK 11 and 17.
 - Test code compiles with `--release 11`, same as main. Virtual-thread verticles are deployed
   through the Vert.x API only (`ThreadingModel.VIRTUAL_THREAD`), never through JDK
   virtual-thread APIs.
@@ -761,10 +766,11 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   shared static client state across test classes).
 
 ## CI
-- JDK 21 job: `mvn verify`, the full suite including virtual-thread tests.
-- JDK 11 job: `mvn verify` with virtual-thread tests excluded. It proves the main artifact
-  builds and the rest of the suite passes on 11.
-- Both jobs must pass without `-Dapi.version` or other Docker workarounds.
+- Test matrix (owner decision, 2026-12-12): `mvn verify` on every LTS from the baseline, JDK 11,
+  17, 21 and 25, with `fail-fast: false`. JDK 21 and 25 run the full suite, including the
+  virtual-thread tests; on JDK 11 and 17 the `java11` profile excludes them. JDK 11 proves the main
+  artifact builds and the rest of the suite passes on the baseline.
+- All four must pass without `-Dapi.version` or other Docker workarounds.
 - Ceph RGW job (`.github/workflows/ceph.yml`): the `S3Client*CephTest`/`*CephTlsTest` suites on JDK
   21 with `S3_TEST_CEPH=true`, on demand and weekly, never on every push (owner decision,
   2026-11-22). GitHub runs its schedule on the default branch only.
