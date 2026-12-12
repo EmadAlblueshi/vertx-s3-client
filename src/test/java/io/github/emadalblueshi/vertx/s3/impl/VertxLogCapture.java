@@ -12,9 +12,10 @@ import java.util.regex.Pattern;
  * <ul>
  *   <li>{@link #start()}: what Vert.x logs at {@code WARNING} or above.</li>
  *   <li>{@link #library()}: what the client logs at {@code WARNING} or above.</li>
+ *   <li>{@link #netty()}: what Netty logs at {@code WARNING} or above.</li>
  *   <li>{@link #everything()}: every record of every logger, at every level.</li>
  * </ul>
- * The first two keep their records off the console, since the tests using them assert on them.
+ * The first three keep their records off the console, since the tests using them assert on them.
  * Reflection is used because the tests run inside the library's module, which doesn't read
  * {@code java.logging}; the package is exported, so reflection may use it.
  */
@@ -70,6 +71,13 @@ final class VertxLogCapture implements AutoCloseable {
   /** What the client logs (logger {@code io.github.emadalblueshi.vertx.s3}) at {@code WARNING} or above, kept off the console. */
   static VertxLogCapture library() {
     return create("io.github.emadalblueshi.vertx.s3", "WARNING", true, false);
+  }
+
+  /**
+   * What Netty logs (logger {@code io.netty}) at {@code WARNING} or above, kept off the console.
+   */
+  static VertxLogCapture netty() {
+    return create("io.netty", "WARNING", true, false);
   }
 
   /**

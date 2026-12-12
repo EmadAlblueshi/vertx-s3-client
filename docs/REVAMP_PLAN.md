@@ -1653,6 +1653,57 @@ part uploads. Design decisions (owner, 2026-11-22):
   "The Vert.x instance is closed", with Vert.x's `RejectedExecutionException` as the cause,
   leaving nothing registered or open; the `@throws` javadoc of `S3Client.create` adds the case,
   and a test covers it.
+  - Changed on 2026-12-12 (owner decisions): no `RejectedExecutionException` is caught. Taking it
+    as "closed" relied on an implementation detail, the pool cleaner the `HttpClient`'s
+    constructor schedules: with the pool cleaner off, a closed `Vertx` failed differently and left
+    an `HttpClient` that Vert.x could no longer close, with an error logged by Netty (R4); a full
+    task queue, bounded through Netty's `io.netty.eventLoop.maxPendingTasks`, would have reported
+    a live `Vertx` closed (R2); and a Vert.x release that stopped scheduling the cleaner would
+    have broken it. Instead, the client registers with its owner (the creating verticle's
+    context, otherwise the `Vertx`) before it creates anything. The registration's refusal, atomic
+    once the owner's close has started, is the only open-or-closed decision: `S3ClientImpl` then
+    throws `IllegalStateException` with no cause and nothing created, "The Vert.x instance is
+    closed" when the owner is the `Vertx`'s close future (closing or closed), "The creating
+    context is already closed" when it is an undeployed verticle's. A close that starts after the
+    registration may call the client's shutdown while the constructor still runs, on another
+    thread: the shutdown waits for the constructor, through a promise completed when it ends
+    either way, then closes what was created, with the event loops still running, since the
+    owner's close waits for it; the client is returned closed. If building the `Transport`, or
+    anything after the registration, fails, the client unregisters and rethrows the failure
+    unchanged, and a shutdown already started completes. Vert.x's own
+    `RejectedExecutionException` propagates unchanged, e.g. on a live `Vertx` whose bounded task
+    queue is full. A client created in a verticle's `stop()` during `Vertx.close()` still works:
+    its owner, that verticle's context, is still open. Internal API (owner decisions,
+    2026-12-12): the `ContextInternal.closeFuture()` of the context `Vertx.getOrCreateContext()`
+    returns, compared by identity with `VertxInternal.closeFuture()`, only to choose the message.
+  - The first design of 2026-12-12, reversed the same day (owner decision): it read whether the
+    owner's close had started before creating anything, then refused at the registration a close
+    that started after that check, closing the `HttpClient` created meanwhile. A scratch copy, with
+    a `VertxWrapper` whose `createHttpClient` closes the real `Vertx`, showed that a close ending
+    in that window shuts the event loops down after the `HttpClient` is created: Vert.x can no
+    longer complete its close, and Netty logs an error (R4). Registering first closes the window:
+    the owner's close can't end before the client's shutdown, which closes the `HttpClient` while
+    the event loops still run. No R4 item remains open.
+  - Done on 2026-12-12 (step 4 below): `S3ClientImplRegistrationTest` creates a client on a
+    closed `Vertx` and on a closing one, held in a verticle's `stop()`, from event-loop, worker,
+    virtual-thread and non-Vert.x callers, and on a closed `Vertx` with the pool cleaner off:
+    each fails as above, Vert.x's metrics SPI counts no `HttpClient` created, and with the pool
+    cleaner off Netty logs nothing. On an undeployed verticle's context, creating a client fails
+    with the context's message, with nothing created. In `stop()` during `Vertx.close()`, on all
+    three threading models, a client is created, sends a request and closes with its verticle's
+    context. From the four callers, a `VertxWrapper` whose `createHttpClient` creates the
+    `HttpClient`, then closes the real `Vertx`, and waits for that close to end if nothing holds
+    it (except on an event loop): the client's registration holds the close, the client is
+    returned closed, one `HttpClient` is created and closed, and Netty logs nothing; against the
+    first design (a scratch control), the wrapper waits, and the `HttpClient` is never closed.
+    Options that Vert.x rejects only when it creates the `HttpClient` (an ALPN list without the
+    client's HTTP version) make building the `Transport` fail after the registration: the client
+    rethrows Vert.x's exception unchanged and is no longer registered, with no `HttpClient`
+    created; if the owner's close started meanwhile, that close completes.
+  - Recorded as a known issue on 2026-12-12 (owner decision; see "Known issues"): if an
+    application bounds Netty's event-loop task queue and the queue is full, creating a client off
+    the context it captures while its owner's close already waits for it makes `create` throw
+    Vert.x's `RejectedExecutionException`, and that close never completes.
 - **Range metadata, `1.0.0-RC.3`, and conditional reads, `1.1.0`:** a service that relays HTTP
   range requests for a large object in a private bucket (for example a video read with seeking)
   needs a range on every read path, the response's range metadata before the body, and
@@ -1772,7 +1823,8 @@ part uploads. Design decisions (owner, 2026-11-22):
      and this plan. The README's memory guidance is raised from the measured peaks, not only
      its figures (owner decision, 2026-12-11): `1.0.0-RC.2`'s soak reached a kernel high-water
      mark of 1,013 MiB with `-Xmx512m`, so a container sized by the README's rule, 512 MiB above
-     the heap's maximum, would have had 11 MiB to spare.
+     the heap's maximum, would have had 11 MiB to spare. The manual also notes the known issue
+     of a full, bounded event-loop task queue (owner decision, 2026-12-12; see "Known issues").
   10. The release commit and its 15-minute validation soak; then the owner's 8-hour soak
       (gate 5), the `Ceph RGW` and `Release dry run` workflows on `master`, and the release note
       (see "Phase 6 — release checklist"). The tag, its push and publishing wait for the
@@ -1809,6 +1861,24 @@ part uploads. Design decisions (owner, 2026-11-22):
   - Removal: when a Vert.x release fixes #6614, the bump to that release runs the reproducer and
     the stalled-server tests without the idle timeout. Once they pass, the bump removes the docs'
     notes, the AGENTS.md entry, this entry and the tests' idle timeout.
+- **A full, bounded event-loop task queue loses completions from other threads** (Vert.x 5.2.4
+  and Netty 4.2.22.Final behaviour, recorded on 2026-12-12 by owner decision; R1 and R4). Only
+  when an application bounds Netty's queue with `io.netty.eventLoop.maxPendingTasks` and it is
+  full, completing a context-bound promise from another thread throws
+  `RejectedExecutionException`, and its listeners never run. That applies to every Future
+  completed across threads. In `S3Client.create` specifically, for a client created off the
+  context it captures (on a non-Vert.x thread, or on a thread of another `Vertx`) while its
+  owner's close already waits for it: `create` throws Vert.x's exception, the owner's close never
+  completes, and what the client created is never closed; on the failure path, Vert.x's
+  exception replaces the original one.
+  - Not reproduced; read in the 5.2.4 sources. `FutureBase.emitResult` hands the listeners of a
+    promise completed off its context to `ContextInternal.execute`, which on an event-loop
+    context is Netty's `eventLoop.execute` (`EventLoopExecutor.execute`). When the bounded queue
+    is full, Netty rejects the task, and the exception reaches the thread completing the promise.
+  - In the library: no workaround. A context-less promise would break rule 3, and catching the
+    exception would be a workaround. The default queue is unbounded, so an application that
+    leaves `io.netty.eventLoop.maxPendingTasks` unset isn't affected. The manual's note on it
+    comes in step 9 of the `1.0.0-RC.3` order of work.
 
 ### Fixed known issues
 - **Undeploy and `Vertx.close()` could leave multipart uploads on the server** (found 2026-12-04;

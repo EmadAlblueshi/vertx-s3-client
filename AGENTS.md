@@ -281,6 +281,9 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   allowed **only inside `impl` packages**, never in the public API's signatures.
 - Use it for context-bound promises (`ContextInternal.promise()`), resource registration
   (`VertxInternal.registerResource`, exactly as Vert.x's own `HttpClient` registers itself), the
+  message of a refused registration (owner decisions, 2026-12-12: whether the
+  `ContextInternal.closeFuture()` of the context `Vertx.getOrCreateContext()` returns is
+  `VertxInternal.closeFuture()`, an identity comparison and nothing else), the
   `HttpClient`'s own scope (a context built by `VertxInternal.contextBuilder()` with its own
   `CloseFuture`, current through `ContextInternal.dispatch` while the `HttpClient` is created; owner
   decision, 2026-12-04, see "Closing the client" under "S3 conventions") and the one warning the
@@ -289,15 +292,19 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   The rule-3 guard lists every internal type it uses (`PackagePolicyTest.ALLOWED_INTERNAL_TYPES`):
   another one fails the guard, and a listed type that is no longer used must be removed.
   Everything else goes through `ContextSupport.Caller` (`bind`, `succeeded`, `failed`,
-  `executeBlocking`, `promise`, `onContext`, `runOnContext`), `ContextSupport.Registration`,
-  `ContextSupport.createOwned` (with `ContextSupport.Owned`) and `ContextSupport.warn`. An
-  explicit `close()` goes through the registration, which unregisters, so a closed client isn't
-  referenced by its context until undeploy. Any other internal API needs explicit approval.
+  `executeBlocking`, `promise`, `onContext`, `runOnContext`), `ContextSupport.registerResource`
+  (with `ContextSupport.Registration`), `ContextSupport.createOwned` (with `ContextSupport.Owned`)
+  and `ContextSupport.warn`. An explicit `close()` goes through the registration, which
+  unregisters, so a closed client isn't referenced by its context until undeploy. Any other
+  internal API needs explicit approval.
 - **On every Vert.x version bump, re-verify every internal API usage** before merging: compile,
-  then run the context test suite on all three threading models, `ContextSupportTest`, and the
-  five undeploy and `Vertx.close()` tests in `StreamingUploadStubTest`, which fail if the
-  `HttpClient` no longer lands in its own scope: `undeployAbortsTheUploadInProgressOnAnEventLoop`,
-  `undeployAbortsTheUploadInProgressOnAWorker`, `undeployAbortsTheUploadInProgressOnAVirtualThread`,
+  then run the context test suite on all three threading models, `ContextSupportTest`,
+  `S3ClientImplRegistrationTest`, which fails if a refusal's message no longer names the owner
+  that refused, or if a close that starts while a client is being created no longer waits for
+  it, and the five undeploy and `Vertx.close()` tests in `StreamingUploadStubTest`, which fail if
+  the `HttpClient` no longer lands in its own scope:
+  `undeployAbortsTheUploadInProgressOnAnEventLoop`, `undeployAbortsTheUploadInProgressOnAWorker`,
+  `undeployAbortsTheUploadInProgressOnAVirtualThread`,
   `closingVertxAbortsTheUploadOfAClientCreatedInAVerticle` and
   `closingVertxAbortsTheUploadOfAClientCreatedOutsideAVerticle`.
 - **On every Vert.x version bump, also re-read two Vert.x internals in the new sources** (owner
@@ -409,7 +416,10 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   closes, so Vert.x registers the `HttpClient` there, not with the creating verticle or the
   `Vertx`, and the transport closes it after the aborts. Otherwise Vert.x closes the `HttpClient`
   at the same time as the client, and the aborts fail. Users are never asked to call `close()` in
-  `stop()` instead.
+  `stop()` instead. A client registers with its owner before it creates anything (owner
+  decisions, 2026-12-12): once the owner's close has started, `S3Client.create` throws
+  `IllegalStateException` with nothing created, and a close that starts while the client is
+  being created waits for the constructor, then closes the client.
 - No default idle timeout (owner decision, 2026-12-04, kept on 2026-12-05 when R1 was made
   precise): the client keeps Vert.x's default, none. The docs require one in production, in the
   same words in the README, the manual and the javadoc: "Set an idle timeout in production: it's

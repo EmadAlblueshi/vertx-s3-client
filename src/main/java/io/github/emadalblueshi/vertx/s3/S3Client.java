@@ -38,12 +38,15 @@ public interface S3Client {
    *
    * @param vertx the Vert.x instance the client is bound to
    * @param options the options (copied; later changes have no effect)
-   * @return the client
+   * @return the client; already closed if the verticle creating it, or else {@code vertx}, started
+   *     closing while the client was being created
    * @throws IllegalArgumentException if the options are invalid, e.g. a missing endpoint, region
    *     or credentials
    * @throws NullPointerException if {@code vertx} or {@code options} is {@code null}
-   * @throws IllegalStateException if the verticle context creating the client is already closed
-   *     (undeployed): nothing could close the client then
+   * @throws IllegalStateException if nothing could close the client: the verticle context creating
+   *     it is already closed (undeployed), or the client is created outside the verticles of
+   *     {@code vertx} once its close has started. Nothing is created then. A verticle's
+   *     {@code stop()} can still create a client, closed with the verticle's context.
    */
   static S3Client create(Vertx vertx, S3ClientOptions options) {
     return new S3ClientImpl(vertx, options);

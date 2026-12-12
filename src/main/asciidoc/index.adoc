@@ -46,7 +46,11 @@ and a local MinIO-compatible server:
 ----
 
 `S3Client.create` validates the options and throws `IllegalArgumentException` if they are invalid
-(missing endpoint, region or credentials, ...).
+(missing endpoint, region or credentials, ...). It throws `IllegalStateException` if nothing could
+close the client: the verticle creating it is already undeployed, or the client is created outside
+the verticles of its `Vertx` once that `Vertx` has started closing. A verticle's `stop()` can still
+create a client, closed with the verticle. If the verticle creating the client, or else its `Vertx`,
+starts closing while the client is being created, `create` returns it already closed.
 
 Payload signing isn't configurable. Over HTTPS, request bodies are sent as `UNSIGNED-PAYLOAD`:
 TLS protects them, and the signature still covers the method, path, query and headers. Over plain

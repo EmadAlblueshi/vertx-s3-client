@@ -71,6 +71,12 @@ public final class S3ClientImpl implements S3Client {
   private final S3Presigner presigner;
   /** Registration with the creating context (or the Vertx instance), which closes the client when it closes. */
   private final ContextSupport.Registration registration;
+  /**
+   * Completed when the constructor ends, whether it succeeds or fails. The client registers before
+   * it creates anything, so its owner may close it while the constructor still runs, on another
+   * thread: that shutdown waits for this.
+   */
+  private final Promise<Void> constructed;
   /** The shutdown Future, set by the first close (explicit or by the owner); non-null means closed. */
   private volatile Future<Void> shutdown;
   /** Streamed uploads in progress, aborted when the client closes. Guarded by {@code this} for additions. */
@@ -87,19 +93,23 @@ public final class S3ClientImpl implements S3Client {
     this.vertx = Objects.requireNonNull(vertx, "vertx");
     this.closeGraceMillis = closeGraceMillis;
     this.config = ClientConfig.from(options);
-    this.transport = new Transport(vertx, config);
-    this.presigner = new S3PresignerImpl(config, transport.signer());
-    ContextSupport.Registration registered;
+    this.constructed = ContextSupport.capture(vertx).promise();
+    // Registers before creating anything: once the owner's close has started, the registration is
+    // refused and nothing is created; a close that starts later waits for the constructor
+    this.registration = ContextSupport.registerResource(vertx, this::shutdown);
     try {
-      registered = ContextSupport.registerResource(vertx, this::shutdown);
-    } catch (IllegalStateException e) {
-      transport.close();
+      this.transport = new Transport(vertx, config);
+      this.presigner = new S3PresignerImpl(config, transport.signer());
+      if (config.httpClientOptions.getLogActivity()) {
+        ContextSupport.warn(S3Client.class, WIRE_LOG_WARNING);
+      }
+    } catch (Throwable e) {
+      // Ends the shutdown's wait, then unregisters and shuts down whatever was created
+      constructed.complete();
+      registration.close();
       throw e;
     }
-    this.registration = registered;
-    if (config.httpClientOptions.getLogActivity()) {
-      ContextSupport.warn(S3Client.class, WIRE_LOG_WARNING);
-    }
+    constructed.complete();
   }
 
   @Override
@@ -672,7 +682,9 @@ public final class S3ClientImpl implements S3Client {
   /**
    * Fails every upload in progress at once (their requests in flight are reset and their multipart
    * uploads aborted), waits for them for at most the close grace, then closes the transport, which
-   * fails whatever still waits; exactly once, and every caller gets the same shutdown Future.
+   * fails whatever still waits; exactly once, and every caller gets the same shutdown Future. The
+   * owner may call it while the constructor still runs, on another thread: it then waits for the
+   * constructor to end.
    */
   private Future<Void> shutdown() {
     Future<Void> current = shutdown;
@@ -681,11 +693,23 @@ public final class S3ClientImpl implements S3Client {
     }
     synchronized (this) {
       if (shutdown == null) {
-        List<ActiveUpload> active = List.copyOf(uploads);
-        shutdown = active.isEmpty() ? transport.close() : abortAll(active).transform(ar -> transport.close());
+        Future<Void> ended = constructed.future();
+        shutdown = ended.isComplete() ? stop() : ended.transform(ar -> stop());
       }
       return shutdown;
     }
+  }
+
+  /**
+   * The shutdown once the constructor has ended; if the constructor failed before creating the
+   * transport, nothing is left to close.
+   */
+  private Future<Void> stop() {
+    if (transport == null) {
+      return ContextSupport.capture(vertx).succeeded(null);
+    }
+    List<ActiveUpload> active = List.copyOf(uploads);
+    return active.isEmpty() ? transport.close() : abortAll(active).transform(ar -> transport.close());
   }
 
   /**

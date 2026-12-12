@@ -28,7 +28,9 @@ import io.vertx.core.internal.logging.LoggerFactory;
  *   <li>{@link #registerResource}: closes a client when the context it was created on closes
  *   (e.g. verticle undeploy), registered exactly like Vert.x's own {@code HttpClient}
  *   ({@code VertxInternal.registerResource}, which replaces the deprecated
- *   {@code ContextInternal.addCloseHook}).</li>
+ *   {@code ContextInternal.addCloseHook}). A refusal's message compares, by identity only, the
+ *   {@code ContextInternal.closeFuture()} of the creating context with
+ *   {@code VertxInternal.closeFuture()} (owner decisions, 2026-12-12).</li>
  *   <li>{@link #createOwned}: creates the client's {@code HttpClient} in a scope of its own, which
  *   only the client closes (a context built with its own {@code CloseFuture}, current through
  *   {@code ContextInternal.dispatch}; owner decision, 2026-12-04). So undeploying the verticle or
@@ -54,19 +56,26 @@ final class ContextSupport {
   /**
    * Registers a resource that is shut down when its owner closes: the current context's close
    * future inside a verticle (undeploy), otherwise the {@code Vertx} instance's (close). This is
-   * how Vert.x 5.2.4 registers its own {@code HttpClient}.
+   * how Vert.x 5.2.4 registers its own {@code HttpClient}. Once the owner's close has started, the
+   * close future refuses the registration, atomically.
    *
-   * @param shutdown shuts the resource down; called at most once through the registration
+   * @param shutdown shuts the resource down; called at most once through the registration, by the
+   *     owner possibly on another thread as soon as the registration is done
    * @return the registration; {@link Registration#close()} unregisters and shuts down
-   * @throws IllegalStateException if the owner is already closed (e.g. the context of an
-   *     undeployed verticle; on a closed {@code Vertx}, creating the HTTP client already fails)
+   * @throws IllegalStateException if the owner's close has started: "The Vert.x instance is
+   *     closed" if the owner is the {@code Vertx}, "The creating context is already closed" if it
+   *     is a verticle's context (undeployed)
    */
   static Registration registerResource(Vertx vertx, Supplier<Future<Void>> shutdown) {
     Objects.requireNonNull(shutdown, "shutdown");
     io.vertx.core.internal.Closeable resource = timeout -> shutdown.get();
     CloseableResource<io.vertx.core.internal.Closeable> hook = ((VertxInternal) vertx).registerResource(resource);
     if (hook == null) {
-      throw new IllegalStateException("The Vert.x instance or the creating context is already closed");
+      // Which close future refused (Vert.x 5.2.4): the current context's when the Vertx owns it,
+      // which getOrCreateContext() returns, otherwise the Vertx's, which a new context has
+      CloseFuture refused = ((ContextInternal) vertx.getOrCreateContext()).closeFuture();
+      throw new IllegalStateException(refused == ((VertxInternal) vertx).closeFuture()
+        ? "The Vert.x instance is closed" : "The creating context is already closed");
     }
     return new Registration(hook);
   }
