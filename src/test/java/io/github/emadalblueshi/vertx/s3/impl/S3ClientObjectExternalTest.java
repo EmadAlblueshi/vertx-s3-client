@@ -17,7 +17,9 @@ import io.vertx.junit5.Timeout;
  * unless it is configured. Over an {@code https://} endpoint every request, bodiless or
  * buffered, uses UNSIGNED-PAYLOAD, so the whole suite verifies that the server accepts it.
  * Keys with empty, {@code .} or {@code ..} segments, and a leading {@code /}, are expected to
- * behave as on AWS. With {@code S3_PATH_STYLE=false} it runs with virtual-hosted-style addressing.
+ * behave as on AWS. A suffix range on an empty object keeps the base class's expectation, Silo's
+ * answer, unverified against a real service. With {@code S3_PATH_STYLE=false} it runs with
+ * virtual-hosted-style addressing.
  */
 @EnabledIf(value = "configured", disabledReason = ExternalBackend.DISABLED_REASON)
 @Timeout(value = 3, timeUnit = TimeUnit.MINUTES)

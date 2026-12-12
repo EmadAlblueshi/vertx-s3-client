@@ -1841,6 +1841,39 @@ part uploads. Design decisions (owner, 2026-11-22):
     without a range accepted; no cancel, or a cancel without a handler; no redaction; no printable
     filter; no clamping of either end; five of the checks removed in turn; the size taken from the
     `Content-Length`; `Accept-Ranges` not read) each fail only the tests meant to catch them.
+  - Done on 2026-12-12 (step 7 below): the `S3ClientObject*` suites read each range form with its
+    metadata, clamped ends, ranges past the end, a read without a range and `headObject`'s
+    `acceptRanges`, and cancel a range at its first chunk with a pool of one, then read again.
+    The `S3ClientPresign*` suites send each form, a range past the end and overrides with a range
+    through a presigned GET URL, which signs only `host`. External gets the same cases.
+    - A probe of the pinned images (Silo `RELEASE.2026-11-12T00-00-00Z` and Ceph RGW `v20.2.5`,
+      each over HTTP and HTTPS alike) found the two servers agreeing on every case but one. Both
+      answer each form with the range S3 should return, and `416` `InvalidRange` without a
+      `Content-Range` to a range past the end and to `bytes=0-` and `bytes=0-0` on an empty
+      object. Both send `Accept-Ranges: bytes` on every response, `HEAD` included.
+    - The exception: `bytes=-1` on an empty object. Silo sends `206` with
+      `Content-Range: bytes 0--1/0` and `Content-Length: 0`, which the client rejects with an
+      `S3ClientException` whose outcome is known. Ceph RGW sends `416` `InvalidRange`. The External
+      suite keeps Silo's expectation, unverified until gate 7. That Spaces runs on Ceph RGW, and so
+      may answer `416` as Ceph RGW does, is unverified until gate 7 too; if it does,
+      `S3ClientObjectExternalTest` overrides `answersASuffixOfAnEmptyObjectWith416()` as the Ceph
+      suites do.
+    - Sent as given, `Bytes=2-4` still gets the whole object from Silo and the range from Ceph
+      RGW; through the client, which sends `bytes=2-4`, both answer with the range.
+    - The Ceph suites pass locally: 306 tests on JDK 21. In a scratch copy, six mutations each
+      fail only the tests meant to catch them: a `cancel()` that leaves the response paused, a
+      `206`'s size taken from its `Content-Length`, `Accept-Ranges` not read, and the presigned
+      GETs sent without their `Range` header, on all four backends; the expectation for
+      `bytes=-1` swapped, in the base class or in the Ceph suites, on the backends it applies to.
+    - Found while writing the cancel test, and reported to the owner; nothing changed in this
+      step. On an event-loop context, a `cancel()` while the response is still arriving delivers
+      the cancellation to the exception handler before it returns: Vert.x reports the reset
+      inside `request().cancel()`, and `ObjectStreamImpl.handleFailure` delivers it at once,
+      against the comment in `cancel()` and AGENTS.md ("a cancellation is delivered after
+      `cancel()` returns"). On a worker or virtual-thread context it comes after `cancel()`
+      returns. A scratch probe on a stub showed both, for a cancel in the data handler and for
+      one on the paused stream right after the head. The test waits for the failure and the
+      cancel, in either order.
 - **Vert.x 5.2.4 for `1.0.0-RC.3`** (owner decisions, 2026-12-11 and 2026-12-12):
   - Exactly 5.2.4, for this release candidate: it must match the Vert.x version of another
     library that a consumer pins together with this one.

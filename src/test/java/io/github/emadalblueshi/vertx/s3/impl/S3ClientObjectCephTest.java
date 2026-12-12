@@ -30,4 +30,10 @@ class S3ClientObjectCephTest extends S3ClientObjectTestBase {
   protected boolean stripsLeadingSlash() {
     return false;
   }
+
+  /** Ceph RGW answers a suffix range on an empty object with a 416 InvalidRange. */
+  @Override
+  protected boolean answersASuffixOfAnEmptyObjectWith416() {
+    return true;
+  }
 }

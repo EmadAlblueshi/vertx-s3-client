@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import io.github.emadalblueshi.vertx.s3.NettyLeakCheck;
@@ -72,6 +73,10 @@ abstract class S3ClientPresignTestBase {
   private static final String INTERNAL_ENDPOINT = "https://s3.internal.invalid";
 
   private static final Pattern ERROR_CODE = Pattern.compile("<Code>([^<]*)</Code>");
+
+  private static final Pattern SIGNED_HEADERS = Pattern.compile("[?&]X-Amz-SignedHeaders=([^&]*)");
+
+  private static final String DIGITS = "0123456789";
 
   protected Vertx vertx;
   protected S3TestBackend backend;
@@ -548,6 +553,73 @@ abstract class S3ClientPresignTestBase {
       })));
   }
 
+  // --- ranges: a presigned GET URL signs only host, so a Range header may be added --------------
+  // (Failure messages quote no URL and no error body, either of which may echo the backend's
+  // configuration: a body is compared only once its status is the one expected.)
+
+  /**
+   * A presigned GET URL signs only {@code host}, so a downloader may add a {@code Range} header the
+   * URL doesn't sign: the server gets it, answering with the range where the same URL without it
+   * gets the whole object, and the signature still verifies. Each range form.
+   */
+  @ParameterizedTest
+  @CsvSource({"bytes=2-4, bytes 2-4/10, 234", "bytes=7-, bytes 7-9/10, 789", "bytes=-3, bytes 7-9/10, 789"})
+  void aPresignedGetTakesAnUnsignedRange(String range, String contentRange, String expected, VertxTestContext testContext) {
+    String key = resources.key(bucket, "range/digits.txt");
+    String url = presigner().presignGet(bucket, key, 10, TimeUnit.MINUTES);
+    assertEquals("host", signedHeaders(url));
+    client.putObject(bucket, key, Buffer.buffer(DIGITS))
+      .compose(etag -> sendWithHeaders(HttpMethod.GET, url, null, Map.of()))
+      .compose(whole -> {
+        assertEquals(200, whole.status, "status without a Range");
+        assertNull(whole.headers.get("Content-Range"));
+        assertEquals(DIGITS, whole.body.toString());
+        return sendWithHeaders(HttpMethod.GET, url, null, Map.of("Range", range));
+      })
+      .onComplete(testContext.succeeding(ranged -> testContext.verify(() -> {
+        assertEquals(206, ranged.status, "status with a Range");
+        assertEquals(contentRange, ranged.headers.get("Content-Range"));
+        assertEquals(String.valueOf(expected.length()), ranged.headers.get("Content-Length"));
+        assertEquals(expected, ranged.body.toString());
+        testContext.completeNow();
+      })));
+  }
+
+  /** A range past the end with a presigned GET: the signature verifies, and the answer is 416. */
+  @Test
+  void aPresignedGetWithAnUnsatisfiableRangeGets416(VertxTestContext testContext) {
+    String key = resources.key(bucket, "range/short.txt");
+    String url = presigner().presignGet(bucket, key, 10, TimeUnit.MINUTES);
+    client.putObject(bucket, key, Buffer.buffer("short"))
+      .compose(etag -> sendWithHeaders(HttpMethod.GET, url, null, Map.of("Range", "bytes=100-")))
+      .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+        assertEquals(416, response.status, "status");
+        assertEquals("InvalidRange", errorCode(response));
+        testContext.completeNow();
+      })));
+  }
+
+  /** GET overrides and a range together: the 206 carries the range and the overridden headers. */
+  @Test
+  void getOverridesApplyToARange(VertxTestContext testContext) {
+    String key = resources.key(bucket, "range/overrides.pdf");
+    String disposition = S3PresignGetOptions.attachment("range.pdf");
+    S3PresignedRequest download = presigner().presignGet(bucket, key, 10, TimeUnit.MINUTES, new S3PresignGetOptions()
+      .setContentType("application/pdf").setContentDisposition(disposition).setCacheControl("no-store"));
+    assertEquals("host", signedHeaders(download.getUrl()));
+    client.putObject(bucket, key, Buffer.buffer(DIGITS), new S3PutObjectOptions().setContentType("application/octet-stream"))
+      .compose(etag -> sendWithHeaders(HttpMethod.GET, download.getUrl(), null, Map.of("Range", "bytes=2-4")))
+      .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+        assertEquals(206, response.status, "status");
+        assertEquals("bytes 2-4/10", response.headers.get("Content-Range"));
+        assertEquals("234", response.body.toString());
+        assertEquals("application/pdf", response.headers.get("Content-Type"));
+        assertEquals(disposition, response.headers.get("Content-Disposition"));
+        assertEquals("no-store", response.headers.get("Cache-Control"));
+        testContext.completeNow();
+      })));
+  }
+
   // --- helpers --------------------------------------------------------------------------------
 
   /** Whether {@code key} exists in the suite's bucket, according to the client. */
@@ -653,6 +725,19 @@ abstract class S3ClientPresignTestBase {
     Matcher matcher = ERROR_CODE.matcher(response.body.toString());
     assertTrue(matcher.find(), response.body.toString());
     assertEquals(code, matcher.group(1), response.body.toString());
+  }
+
+  /** The headers {@code url} signs, from its {@code X-Amz-SignedHeaders}; never quotes the URL. */
+  private static String signedHeaders(String url) {
+    Matcher matcher = SIGNED_HEADERS.matcher(url);
+    assertTrue(matcher.find(), "the URL has no X-Amz-SignedHeaders parameter");
+    return matcher.group(1);
+  }
+
+  /** The S3 error code in {@code response}'s body, or {@code null}; never quotes the body. */
+  private static String errorCode(Response response) {
+    Matcher matcher = ERROR_CODE.matcher(response.body.toString());
+    return matcher.find() ? matcher.group(1) : null;
   }
 
   private static String replaceOnce(String url, String target, String replacement) {

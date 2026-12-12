@@ -11,9 +11,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
@@ -24,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import io.github.emadalblueshi.vertx.s3.NettyLeakCheck;
@@ -33,6 +36,7 @@ import io.github.emadalblueshi.vertx.s3.S3ClientOptions;
 import io.github.emadalblueshi.vertx.s3.S3ListObjectsOptions;
 import io.github.emadalblueshi.vertx.s3.S3ListObjectsResult;
 import io.github.emadalblueshi.vertx.s3.S3ListedObject;
+import io.github.emadalblueshi.vertx.s3.S3ObjectMetadata;
 import io.github.emadalblueshi.vertx.s3.S3ObjectStream;
 import io.github.emadalblueshi.vertx.s3.S3PutObjectOptions;
 import io.github.emadalblueshi.vertx.s3.S3ServiceException;
@@ -80,6 +84,16 @@ abstract class S3ClientObjectTestBase {
    * same object (Silo does; on AWS they are distinct keys).
    */
   protected abstract boolean stripsLeadingSlash();
+
+  /**
+   * Whether the backend answers a suffix range on an empty object ({@code bytes=-1}) with a
+   * {@code 416} {@code InvalidRange}, as Ceph RGW does, rather than with a {@code 206} whose
+   * {@code Content-Range} is malformed ({@code bytes 0--1/0}), as Silo does, which the client
+   * rejects.
+   */
+  protected boolean answersASuffixOfAnEmptyObjectWith416() {
+    return false;
+  }
 
   /** Size of the object streamed with a slow consumer. */
   protected int largeObjectSize() {
@@ -355,6 +369,149 @@ abstract class S3ClientObjectTestBase {
       })));
   }
 
+  // --- range reads: what a read carries, as its metadata says ------------------------------------
+
+  private static final String DIGITS = "0123456789";
+
+  /** Without a range: a 200 whose metadata gives the object's size and no range. */
+  @Test
+  void aReadWithoutARangeReportsTheWholeObject(VertxTestContext testContext) {
+    String key = "range/whole.txt";
+    put(client, key, Buffer.buffer(DIGITS), null)
+      .compose(etag -> client.getObjectStream(bucket, key))
+      .compose(stream -> {
+        testContext.verify(() -> assertReadMetadata(stream.metadata(), 200, -1, -1, DIGITS.length()));
+        return text(stream);
+      })
+      .onComplete(testContext.succeeding(body -> testContext.verify(() -> {
+        assertEquals(DIGITS, body);
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * Each range form, {@code first-last}, {@code first-} and {@code -suffix}, and the ends S3
+   * clamps: a last byte past the end, and a suffix longer than the object. The metadata gives the
+   * range S3 returns, the object's size and the length of the body.
+   */
+  @ParameterizedTest
+  @CsvSource({"bytes=2-4, 2, 4", "bytes=7-, 7, 9", "bytes=-3, 7, 9", "bytes=0-0, 0, 0", "bytes=0-, 0, 9",
+    "bytes=5-999, 5, 9", "bytes=-100, 0, 9"})
+  void eachRangeFormReportsItsRange(String range, int rangeStart, int rangeEnd, VertxTestContext testContext) {
+    String key = "range/digits.txt";
+    put(client, key, Buffer.buffer(DIGITS), null)
+      .compose(etag -> client.getObjectStream(bucket, key, range))
+      .compose(stream -> {
+        testContext.verify(() -> assertReadMetadata(stream.metadata(), 206, rangeStart, rangeEnd, DIGITS.length()));
+        return text(stream);
+      })
+      .onComplete(testContext.succeeding(body -> testContext.verify(() -> {
+        assertEquals(DIGITS.substring(rangeStart, rangeEnd + 1), body);
+        testContext.completeNow();
+      })));
+  }
+
+  /** A range that starts at or past the end of the object: S3's 416 InvalidRange. */
+  @ParameterizedTest
+  @ValueSource(strings = {"bytes=10-", "bytes=10-20", "bytes=100-200"})
+  void aRangePastTheEndIsInvalidRange(String range, VertxTestContext testContext) {
+    String key = "range/past-the-end.txt";
+    put(client, key, Buffer.buffer(DIGITS), null)
+      .compose(etag -> client.getObjectStream(bucket, key, range))
+      .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        S3ServiceException service = assertInstanceOf(S3ServiceException.class, e);
+        assertEquals(416, service.getStatusCode());
+        assertEquals("InvalidRange", service.getErrorCode());
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * A suffix range on an empty object, {@code bytes=-1}: a 416 from Ceph RGW; from Silo, a 206
+   * whose Content-Range is malformed, {@code bytes 0--1/0}, which the client rejects as a read
+   * whose outcome is known. See {@link #answersASuffixOfAnEmptyObjectWith416()}.
+   */
+  @Test
+  void aSuffixRangeOnAnEmptyObject(VertxTestContext testContext) {
+    String key = "range/empty.txt";
+    put(client, key, Buffer.buffer(), null)
+      .compose(etag -> client.getObjectStream(bucket, key, "bytes=-1"))
+      .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        if (answersASuffixOfAnEmptyObjectWith416()) {
+          S3ServiceException service = assertInstanceOf(S3ServiceException.class, e);
+          assertEquals(416, service.getStatusCode());
+          assertEquals("InvalidRange", service.getErrorCode());
+        } else {
+          S3ClientException rejected = assertInstanceOf(S3ClientException.class, e);
+          assertFalse(rejected.isOutcomeUnknown(), "a read");
+          assertEquals("Invalid 206 response to the range \"bytes=-1\": Content-Range \"bytes 0--1/0\" is not "
+            + "bytes first-last/size or bytes first-last/*", rejected.getMessage());
+        }
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * A range cancelled at its first chunk, on a client with one pooled connection: the stream fails
+   * with the cancellation, whose outcome is known, the cancel completes, and a second read on the
+   * same client succeeds, which it can only do once the cancelled read has released the connection.
+   * The test waits for both the failure and the cancel, in whichever order they come.
+   */
+  @Test
+  void aCancelMidRangeReleasesItsConnection(VertxTestContext testContext) {
+    S3ClientOptions options = TestResources.clientOptions(backend);
+    options.getPoolOptions().setHttp1MaxSize(1);
+    S3Client single = S3Client.create(vertx, options);
+    byte[] data = random(4 * 1024 * 1024);
+    String key = "range/cancel.bin";
+    put(single, key, Buffer.buffer(data), null)
+      .compose(etag -> single.getObjectStream(bucket, key, "bytes=1000-"))
+      .compose(stream -> {
+        Promise<Throwable> failed = Promise.promise();
+        Promise<Void> cancelled = Promise.promise();
+        AtomicBoolean cancelling = new AtomicBoolean();
+        stream.exceptionHandler(failed::tryComplete).endHandler(v -> failed.tryFail("the cancelled range ended"));
+        stream.handler(chunk -> {
+          if (!cancelling.getAndSet(true)) {
+            stream.cancel().onComplete(cancelled);
+          }
+        });
+        stream.resume();
+        return Future.all(failed.future(), cancelled.future()).map(both -> failed.future().result());
+      })
+      .compose(failure -> {
+        testContext.verify(() -> {
+          S3ClientException cancellation = assertInstanceOf(S3ClientException.class, failure);
+          assertEquals("The object stream was cancelled", cancellation.getMessage());
+          assertFalse(cancellation.isOutcomeUnknown(), "a read");
+        });
+        return single.getObjectStream(bucket, key, "bytes=0-99");
+      })
+      .compose(stream -> stream.collect(Collectors.toList()))
+      .eventually(single::close)
+      .onComplete(testContext.succeeding(chunks -> testContext.verify(() -> {
+        assertArrayEquals(Arrays.copyOfRange(data, 0, 100), concat(chunks).getBytes());
+        testContext.completeNow();
+      })));
+  }
+
+  /** headObject sets only acceptRanges of the properties that say what a read carries. */
+  @Test
+  void headObjectReportsAcceptRanges(VertxTestContext testContext) {
+    String key = "range/head.txt";
+    put(client, key, Buffer.buffer(DIGITS), null)
+      .compose(etag -> client.headObject(bucket, key))
+      .onComplete(testContext.succeeding(head -> testContext.verify(() -> {
+        assertEquals("bytes", head.getAcceptRanges(), "acceptRanges");
+        assertEquals(DIGITS.length(), head.getContentLength(), "contentLength");
+        assertEquals(-1, head.getStatusCode(), "statusCode");
+        assertEquals(-1, head.getRangeStart(), "rangeStart");
+        assertEquals(-1, head.getRangeEnd(), "rangeEnd");
+        assertEquals(-1, head.getObjectSize(), "objectSize");
+        testContext.completeNow();
+      })));
+  }
+
   // --- ListObjectsV2 (each test lists its own prefix: other tests' objects share the bucket) ---
 
   @Test
@@ -575,6 +732,25 @@ abstract class S3ClientObjectTestBase {
         return text;
       });
     });
+  }
+
+  /** The whole body of {@code stream}, as text. */
+  private static Future<String> text(S3ObjectStream stream) {
+    return stream.collect(Collectors.toList()).map(chunks -> concat(chunks).toString());
+  }
+
+  /**
+   * Checks what a read's metadata says it carries: its status, its range ({@code -1} for a 200),
+   * the object's size, a content length that is the body's, and Accept-Ranges.
+   */
+  private static void assertReadMetadata(S3ObjectMetadata metadata, int statusCode, long rangeStart, long rangeEnd,
+                                         long objectSize) {
+    assertEquals(statusCode, metadata.getStatusCode(), "statusCode");
+    assertEquals(rangeStart, metadata.getRangeStart(), "rangeStart");
+    assertEquals(rangeEnd, metadata.getRangeEnd(), "rangeEnd");
+    assertEquals(objectSize, metadata.getObjectSize(), "objectSize");
+    assertEquals(statusCode == 206 ? rangeEnd - rangeStart + 1 : objectSize, metadata.getContentLength(), "contentLength");
+    assertEquals("bytes", metadata.getAcceptRanges(), "acceptRanges");
   }
 
   private static Buffer concat(List<Buffer> chunks) {

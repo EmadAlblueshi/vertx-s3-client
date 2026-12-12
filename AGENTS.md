@@ -699,6 +699,17 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   closed while still arriving, with nothing logged. The context suites check the metadata against
   Silo, with a mixed-case unit that Silo would answer with the whole object unless it is sent in
   lowercase, and a rejected `206`, on every caller kind.
+  - The `S3ClientObject*` suites (every backend) read each range form with all five properties,
+    clamped ends, ranges past the end (`416`), a read without a range and `headObject`'s
+    `acceptRanges`. They also cancel a range at its first chunk on a client with one pooled
+    connection, then read again on it.
+  - A suffix range on an empty object (`bytes=-1`) is an explicit expectation: Silo answers `206`
+    with `Content-Range: bytes 0--1/0`, which the client rejects, and Ceph RGW `416`. External
+    keeps Silo's, unverified until gate 7 runs the external profile.
+  - The `S3ClientPresign*` suites send each range form, a range past the end and a range with GET
+    overrides through a presigned GET URL, which signs only `host`: the server answers the range,
+    so it got the header, and the signature verifies. Their failure messages for ranges quote no
+    URL and no error body, either of which may echo the backend's configuration.
 - Streamed-upload memory (`StreamingUploadMemoryTest`, owner decision, 2026-12-02) is tested
   against a plain-HTTP stub on its own `Vertx` that checks every body against its signed hash:
   - The uploading event loop allocates less than one byte per byte streamed: 24 MiB in 64 KiB
