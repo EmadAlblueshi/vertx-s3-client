@@ -87,7 +87,7 @@ received nothing for that long fails with an `S3ClientException`, and its connec
 Choose it longer than the longest silence your requests can have:
 
 * A copy may send nothing until it is done (see "Copying objects"). Cut off, its outcome is
-unknown.
+unknown: `isOutcomeUnknown()` is `true` (see "Errors").
 * Nothing is read while an object stream is paused, by a slow consumer or before you start reading
 it. Cut off, the stream fails.
 * A server may take a while to answer a request that does a lot of work, such as completing a
@@ -237,7 +237,10 @@ anything fails (the stream, the file, a part, the completion) or the client is c
 upload, the multipart upload is aborted, so that no parts are left behind, and the future fails with
 the original cause: the stream's own exception if the stream failed. If the abort fails too, it is
 attached as suppressed, and the multipart upload stays on the server, where `listMultipartUploads`
-finds it. An upload already completing when the client is closed may still finish (see "Closing").
+finds it. So does an upload whose CreateMultipartUpload response was lost: the server may have
+created it, but the client never got its id, so it can't abort it. Remove such uploads with
+`abortMultipartUpload` (see "Giving up and cleaning up"). An upload already completing when the
+client is closed may still finish (see "Closing").
 Over plain HTTP each part is signed with its SHA-256: streamed parts are hashed as they arrive, and
 file parts are read twice, once to hash them. Over HTTPS nothing is hashed (`UNSIGNED-PAYLOAD`).
 
@@ -395,10 +398,11 @@ the object and the busier the server. An idle timeout shorter than the copy cuts
 longer than your longest copy (see "Transport options").
 
 If the request was sent but no result could be read (the connection failed, an idle timeout
-expired, the client was closed), the copy fails with an `S3ClientException`, and it may or may not
-have been made. The same holds for a `502`, `503` or `504` without an S3 error code, which a proxy
-or load balancer can answer while the copy goes on. Copying again is safe while the source is
-unchanged: it makes the same copy. To find out instead, read the destination with `headObject`.
+expired, the client was closed), the copy fails with an `S3ClientException` whose
+`isOutcomeUnknown()` is `true`: it may or may not have been made. The same holds for a `502`,
+`503` or `504` without an S3 error code, which a proxy or load balancer can answer while the copy
+goes on. Copying again is safe while the source is unchanged: it makes the same copy. To find out
+instead, read the destination with `headObject`.
 An older object may already have been there: compare its `ETag` and `Last-Modified` with their
 values from before the copy, or its `ETag` with the source's. The copy of an object uploaded in one
 request usually has the source's `ETag`; for a multipart source, some servers give the copy a new
@@ -594,8 +598,9 @@ Until an upload is completed or aborted, its parts are stored, and usually bille
 the app gives up on with `abortMultipartUpload`. A part that was still being uploaded may be stored
 after the abort; aborting again removes it.
 
-Uploads can also be abandoned without anyone noticing: an app that never comes back, or a backend
-that created an upload but crashed before storing its id. A cleanup job finds them with
+Uploads can also be abandoned without anyone noticing: an app that never comes back, a backend
+that created an upload but crashed before storing its id, or a `putObject` from a stream or a
+`putFile` whose CreateMultipartUpload response was lost. A cleanup job finds them with
 `listMultipartUploads` and aborts the old ones:
 
 [source,$lang]
@@ -632,10 +637,23 @@ large objects.
 Failures are `S3Exception` instances. An `S3ServiceException` means the server answered with an
 error response: it carries the HTTP status, the S3 error code (when the response has an error
 document), and the request id to quote in support requests. Any other failure (connection, TLS,
-an unreadable response, an invalid argument, a closed client) is an `S3ClientException`. One from
-an argument check, or from an operation started after `close()`, means that nothing was sent. Any
-other may come after the request reached the server: a change it asked for, such as a copy, may
-then have been made anyway (see "Copying objects").
+an unreadable response, an invalid argument, a closed client) is an `S3ClientException`.
+
+An `S3ClientException` tells whether the change an operation asked for may have been made:
+`isOutcomeUnknown()` is `true` only when a request that could change what is stored was sent, its
+whole body written, and its result wasn't read (the connection failed, an idle timeout expired or
+the client was closed before the response came, or the response was unreadable). It is `false` when
+nothing was stored: an argument check failed, or the client was closed before the operation
+started; the failure came before such a request was sent, or cut it off before its whole body was
+written, which a server can't store; the operation only reads; or an upload from a stream or a file
+failed before its PutObject or CompleteMultipartUpload was sent, and its multipart upload, if any,
+was aborted.
+
+To resolve an unknown outcome, read the state back before you repeat the request: an object with
+`headObject` or `listObjects`, comparing its `ETag` and `Last-Modified` with what you expect, as
+an older object may already have been there; a bucket with `headBucket`; a multipart upload with
+`listMultipartUploads`. Never repeat a request that isn't idempotent without reading back first: a
+repeated `createMultipartUpload` creates a second upload.
 
 [source,$lang]
 ----

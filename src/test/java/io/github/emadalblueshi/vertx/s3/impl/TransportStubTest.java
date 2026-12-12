@@ -24,12 +24,15 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import io.github.emadalblueshi.vertx.s3.NettyLeakCheck;
 import io.github.emadalblueshi.vertx.s3.NettyLeaks;
 import io.github.emadalblueshi.vertx.s3.S3Client;
 import io.github.emadalblueshi.vertx.s3.S3ClientException;
 import io.github.emadalblueshi.vertx.s3.S3ClientOptions;
+import io.github.emadalblueshi.vertx.s3.S3CompletedPart;
 import io.github.emadalblueshi.vertx.s3.S3Credentials;
 import io.github.emadalblueshi.vertx.s3.S3ListObjectsOptions;
 import io.github.emadalblueshi.vertx.s3.S3PutObjectOptions;
@@ -105,6 +108,13 @@ class TransportStubTest {
       last.set(captured);
       requests.incrementAndGet();
       Stub stub = responder.get().apply(captured);
+      if (stub.closeConnection) {
+        request.connection().close();
+        return;
+      }
+      if (stub.withholdResponse) {
+        return; // the client resets the request, closing the connection
+      }
       io.vertx.core.http.HttpServerResponse response = request.response().setStatusCode(stub.status);
       stub.headers.forEach(response::putHeader);
       Buffer out = stub.raw != null ? stub.raw : Buffer.buffer(stub.body);
@@ -353,7 +363,7 @@ class TransportStubTest {
   void invalidBucketNameFailsWithoutAnyRequest(VertxTestContext testContext) {
     S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
     client.createBucket("Invalid_Name").eventually(client::close).onComplete(testContext.failing(e -> testContext.verify(() -> {
-      assertInstanceOf(S3ClientException.class, e);
+      assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "nothing sent");
       assertTrue(e.getMessage().startsWith("Invalid bucket name \"Invalid_Name\""), e.getMessage());
       assertEquals(0, requests.get());
       testContext.completeNow();
@@ -412,7 +422,7 @@ class TransportStubTest {
   void malformedSuccessBodyBecomesClientException(VertxTestContext testContext) {
     responder.set(c -> new Stub(200, "<ListAllMyBucketsResult><Buckets>"));
     expectFailure(testContext, e -> {
-      assertInstanceOf(S3ClientException.class, e);
+      assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
       assertInstanceOf(XmlParseException.class, e.getCause());
     });
   }
@@ -438,11 +448,125 @@ class TransportStubTest {
       .compose(v -> client.close())
       .compose(v -> client.listBuckets())
       .onComplete(testContext.failing(e -> testContext.verify(() -> {
-        assertInstanceOf(S3ClientException.class, e);
+        assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "nothing sent");
         assertTrue(e.getMessage().contains("closed"), e.getMessage());
         assertFalse(requests.get() > 0);
         testContext.completeNow();
       })));
+  }
+
+  // --- the outcome of a failure: S3ClientException.isOutcomeUnknown() ----------------------------
+
+  /** Every kind of operation, and whether it could change what is stored. */
+  private enum Operation {
+    LIST_BUCKETS(false), CREATE_BUCKET(true), HEAD_BUCKET(false), DELETE_BUCKET(true), LIST_OBJECTS(false),
+    PUT_OBJECT(true), PUT_OBJECT_FROM_A_STREAM(true), PUT_FILE(true), GET_OBJECT(false),
+    GET_OBJECT_STREAM(false), HEAD_OBJECT(false), DELETE_OBJECT(true), COPY_OBJECT(true),
+    CREATE_MULTIPART_UPLOAD(true), COMPLETE_MULTIPART_UPLOAD(true), ABORT_MULTIPART_UPLOAD(true),
+    LIST_PARTS(false), LIST_MULTIPART_UPLOADS(false);
+
+    final boolean writes;
+
+    Operation(boolean writes) {
+      this.writes = writes;
+    }
+  }
+
+  /**
+   * A failure before anything is sent leaves the outcome known, whatever the operation: the
+   * client doesn't trust the stub's certificate, so the TLS handshake fails before the request is
+   * written.
+   */
+  @ParameterizedTest
+  @EnumSource(Operation.class)
+  void aFailureBeforeSendingLeavesTheOutcomeKnown(Operation operation, VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, new S3ClientOptions().setEndpoint("https://localhost:" + https.actualPort())
+      .setRegion("test-west-1").setCredentials(new S3Credentials("AKIDEXAMPLE", "secret")));
+    run(operation, client).eventually(client::close).onComplete(testContext.failing(e -> testContext.verify(() -> {
+      assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), e::toString);
+      assertEquals(0, requests.get(), "nothing reached the stub");
+      testContext.completeNow();
+    })));
+  }
+
+  /**
+   * A connection lost once the stub has read the whole request, before any response, leaves the
+   * outcome unknown for an operation that could change what is stored, and known for a read.
+   */
+  @ParameterizedTest
+  @EnumSource(Operation.class)
+  void aConnectionLostAfterSendingLeavesTheOutcomeUnknownForWritesOnly(Operation operation,
+                                                                        VertxTestContext testContext) {
+    responder.set(c -> new Stub(200, "").closeConnection());
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    run(operation, client).eventually(client::close).onComplete(testContext.failing(e -> testContext.verify(() -> {
+      S3ClientException failure = assertInstanceOf(S3ClientException.class, e);
+      assertTrue(failure.getMessage().startsWith("S3 request failed: "), failure.getMessage());
+      assertEquals(operation.writes, failure.isOutcomeUnknown(), failure::toString);
+      assertEquals(1, requests.get(), "the stub read the whole request");
+      testContext.completeNow();
+    })));
+  }
+
+  /** Runs {@code operation} with small arguments; it fails against the stubs of the tests above. */
+  private Future<?> run(Operation operation, S3Client client) {
+    switch (operation) {
+      case LIST_BUCKETS:
+        return client.listBuckets();
+      case CREATE_BUCKET:
+        return client.createBucket("bucket");
+      case HEAD_BUCKET:
+        return client.headBucket("bucket");
+      case DELETE_BUCKET:
+        return client.deleteBucket("bucket");
+      case LIST_OBJECTS:
+        return client.listObjects("bucket", null);
+      case PUT_OBJECT:
+        return client.putObject("bucket", "key", Buffer.buffer("hello"));
+      case PUT_OBJECT_FROM_A_STREAM:
+        return putFromAStream(client, "hello");
+      case PUT_FILE:
+        return tempFile("hello").compose(path -> client.putFile("bucket", "key", path));
+      case GET_OBJECT:
+        return client.getObject("bucket", "key");
+      case GET_OBJECT_STREAM:
+        return client.getObjectStream("bucket", "key");
+      case HEAD_OBJECT:
+        return client.headObject("bucket", "key");
+      case DELETE_OBJECT:
+        return client.deleteObject("bucket", "key");
+      case COPY_OBJECT:
+        return client.copyObject("bucket", "source", "bucket", "key");
+      case CREATE_MULTIPART_UPLOAD:
+        return client.createMultipartUpload("bucket", "key", null);
+      case COMPLETE_MULTIPART_UPLOAD:
+        return client.completeMultipartUpload("bucket", "key", "up-1", List.of(new S3CompletedPart(1, "\"e1\"")));
+      case ABORT_MULTIPART_UPLOAD:
+        return client.abortMultipartUpload("bucket", "key", "up-1");
+      case LIST_PARTS:
+        return client.listParts("bucket", "key", "up-1");
+      case LIST_MULTIPART_UPLOADS:
+        return client.listMultipartUploads("bucket", null);
+      default:
+        throw new AssertionError(operation);
+    }
+  }
+
+  /** {@code putObject} from a stream of one chunk: one PutObject, sent when the stream ends. */
+  private Future<String> putFromAStream(S3Client client, String content) {
+    ScriptedReadStream source = new ScriptedReadStream(vertx.getOrCreateContext());
+    Future<String> upload = client.putObject("bucket", "key", source);
+    source.whenResumed().compose(v -> source.emit(content)).compose(v -> source.end());
+    return upload;
+  }
+
+  /** A temporary file with {@code content}, deleted when the JVM exits. */
+  private Future<String> tempFile(String content) {
+    return vertx.fileSystem().createTempFile("vertx-s3-upload-", ".bin")
+      .compose(path -> {
+        new java.io.File(path).deleteOnExit();
+        return vertx.fileSystem().writeFile(path, Buffer.buffer(content)).map(path);
+      });
   }
 
   // --- streamed bodies (file ranges): the transport's own pipe -------------------------------------
@@ -461,17 +585,147 @@ class TransportStubTest {
     })));
   }
 
-  /** A body that ends short of its Content-Length (a file that shrank) resets the request instead of ending it. */
+  /**
+   * A body that ends short of its Content-Length (a file that shrank) resets the request instead of
+   * ending it. The request was never sent, its whole body never handed over, so it can't be
+   * stored: the outcome is known.
+   */
   @Test
   void streamedBodyEndingShortResetsTheRequest(VertxTestContext testContext) {
     ScriptedReadStream body = pausedSource();
     Transport.StreamedExchange exchange = streamed(body, 5);
     body.whenResumed().compose(v -> body.emit("abc")).compose(v -> body.end());
     exchange.response.onComplete(testContext.failing(e -> testContext.verify(() -> {
-      assertInstanceOf(S3ClientException.class, e);
+      assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "3 of 5 bytes written");
       assertEquals("The file changed during the upload: 5 bytes expected, 3 read", e.getMessage());
       connectionClosed.get().future().onComplete(testContext.succeedingThenComplete());
     })));
+  }
+
+  /** A body that ends before its first byte resets a request never sent: the outcome is known. */
+  @Test
+  void streamedBodyEndingBeforeItsFirstByteLeavesTheOutcomeKnown(VertxTestContext testContext) {
+    ScriptedReadStream body = pausedSource();
+    Transport.StreamedExchange exchange = streamed(body, 5);
+    body.whenResumed().compose(v -> body.end());
+    exchange.response.onComplete(testContext.failing(e -> testContext.verify(() -> {
+      assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "nothing written");
+      assertEquals("The file changed during the upload: 5 bytes expected, 0 read", e.getMessage());
+      assertEquals(0, requests.get());
+      testContext.completeNow();
+    })));
+  }
+
+  /**
+   * A streamed request counts as sent at its final write, once its whole body is handed to the
+   * transport, not at its first byte; a reset after that, before the response, doesn't undo it.
+   * The stub reads the whole request (its Content-Length is met; the body never ends) and never
+   * answers.
+   */
+  @Test
+  void streamedRequestIsSentAtItsFinalWrite(VertxTestContext testContext) {
+    Promise<Void> received = Promise.promise();
+    responder.set(c -> {
+      received.tryComplete();
+      return new Stub(200, "").withholdResponse();
+    });
+    ScriptedReadStream body = pausedSource();
+    Transport.StreamedExchange exchange = streamed(body, 5);
+    S3ClientException closing = S3ClientException.outcomeUnknown("closing", null);
+    body.whenResumed()
+      .compose(v -> body.emit("abc"))
+      .compose(v -> {
+        testContext.verify(() -> assertFalse(exchange.sent(), "3 of 5 bytes written"));
+        return body.emit("de");
+      })
+      .compose(v -> {
+        testContext.verify(() -> assertTrue(exchange.sent(), "5 of 5 bytes written"));
+        return received.future();
+      })
+      .onComplete(v -> exchange.reset(closing));
+    exchange.response.onComplete(testContext.failing(e -> testContext.verify(() -> {
+      assertSame(closing, e);
+      assertTrue(exchange.sent(), "still sent after the reset");
+      connectionClosed.get().future().onComplete(testContext.succeedingThenComplete());
+    })));
+  }
+
+  /**
+   * A streamed request whose connection is lost once its whole body is written leaves the outcome
+   * unknown: the stub closes the connection once it has read the whole request.
+   */
+  @Test
+  void aStreamedRequestLostOnceItsWholeBodyIsWrittenLeavesTheOutcomeUnknown(VertxTestContext testContext) {
+    responder.set(c -> new Stub(200, "").closeConnection());
+    ScriptedReadStream body = pausedSource();
+    Transport.StreamedExchange exchange = streamed(body, 5);
+    body.whenResumed().compose(v -> body.emit("hello"));
+    exchange.response.onComplete(testContext.failing(e -> testContext.verify(() -> {
+      S3ClientException failure = assertInstanceOf(S3ClientException.class, e);
+      assertTrue(failure.getMessage().startsWith("S3 request failed: "), failure.getMessage());
+      assertTrue(failure.isOutcomeUnknown(), "its whole body written, and its result unread");
+      testContext.completeNow();
+    })));
+  }
+
+  /**
+   * A streamed request whose connection is lost before its whole body is written leaves the outcome
+   * known: a server can't store a request short of its Content-Length. The server closes the
+   * connection when the body's first bytes arrive; only 3 of its 5 bytes are ever written.
+   */
+  @Test
+  void aStreamedRequestLostBeforeItsWholeBodyIsWrittenLeavesTheOutcomeKnown(VertxTestContext testContext) {
+    vertx.createHttpServer()
+      .requestHandler(request -> request.handler(chunk -> request.connection().close()))
+      .listen(0, "localhost")
+      .compose(closing -> {
+        Transport transport = transport(options(closing.actualPort(), false));
+        ScriptedReadStream body = pausedSource();
+        Transport.StreamedExchange exchange = transport.executeStreamed(ContextSupport.capture(vertx),
+          S3Request.object(HttpMethod.PUT, "bucket", "k", List.of(), null).withPayloadHash(S3SignatureV4.UNSIGNED_PAYLOAD),
+          body, 5);
+        body.whenResumed().compose(v -> body.emit("abc"));
+        return exchange.response.transform(Future::succeededFuture)
+          .eventually(transport::close)
+          .eventually(closing::close);
+      })
+      .onComplete(testContext.succeeding(result -> testContext.verify(() -> {
+        S3ClientException failure = assertInstanceOf(S3ClientException.class, result.cause());
+        assertTrue(failure.getMessage().startsWith("S3 request failed: "), failure.getMessage());
+        assertFalse(failure.isOutcomeUnknown(), "3 of 5 bytes written");
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * A streamed write whose result is over the limit leaves its outcome unknown, as a buffered
+   * write's does: a response came, so it was sent. A request of an upload's own, a part, leaves it
+   * known.
+   */
+  @Test
+  void aStreamedWriteWhoseResultIsOverTheLimitLeavesTheOutcomeUnknown(VertxTestContext testContext) {
+    responder.set(c -> new Stub(200, Buffer.buffer(new byte[Transport.MAX_BUFFERED_RESPONSE_SIZE + 1])));
+    String message = "The response body exceeds the limit of " + Transport.MAX_BUFFERED_RESPONSE_SIZE + " bytes";
+    ScriptedReadStream object = pausedSource();
+    Transport.StreamedExchange put = streamed(object, 5, false);
+    object.whenResumed().compose(v -> object.emit("hello")).compose(v -> object.end());
+    put.response
+      .transform(putResult -> {
+        testContext.verify(() -> {
+          S3ClientException e = assertInstanceOf(S3ClientException.class, putResult.cause());
+          assertEquals(message, e.getMessage());
+          assertTrue(e.isOutcomeUnknown(), "a PutObject");
+        });
+        ScriptedReadStream part = pausedSource();
+        Transport.StreamedExchange upload = streamed(part, 5, true);
+        part.whenResumed().compose(v -> part.emit("hello")).compose(v -> part.end());
+        return upload.response;
+      })
+      .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        assertEquals(message, e.getMessage());
+        assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a part of an upload's own");
+        testContext.completeNow();
+      })));
   }
 
   /** A body that fails resets the request (Vert.x's own pipe would end it, leaving the server waiting). */
@@ -543,10 +797,15 @@ class TransportStubTest {
   }
 
   private Transport.StreamedExchange streamed(ScriptedReadStream body, long length) {
+    return streamed(body, length, false);
+  }
+
+  /** A streamed PutObject; with {@code inUpload}, a request of an upload's own (a part). */
+  private Transport.StreamedExchange streamed(ScriptedReadStream body, long length, boolean inUpload) {
     Transport transport = new Transport(vertx, ClientConfig.from(options(http.actualPort(), false)));
-    return transport.executeStreamed(ContextSupport.capture(vertx),
-      S3Request.object(HttpMethod.PUT, "bucket", "k", java.util.List.of(), null).withPayloadHash(S3SignatureV4.UNSIGNED_PAYLOAD),
-      body, length);
+    S3Request request = S3Request.object(HttpMethod.PUT, "bucket", "k", java.util.List.of(), null)
+      .withPayloadHash(S3SignatureV4.UNSIGNED_PAYLOAD);
+    return transport.executeStreamed(ContextSupport.capture(vertx), inUpload ? request.inUpload() : request, body, length);
   }
 
   // --- objects: wire format, size limits, streams ---------------------------------------------------
@@ -579,7 +838,7 @@ class TransportStubTest {
     responder.set(c -> new Stub(200, "<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated>"
       + "<Contents><Key>k</Key><Size>1</Size></Contents></ListBucketResult>"));
     client.listObjects("bucket", null).eventually(client::close).onComplete(testContext.failing(e -> testContext.verify(() -> {
-      assertInstanceOf(S3ClientException.class, e);
+      assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
       assertEquals("ListObjectsV2 response is truncated but has no continuation token", e.getMessage());
       testContext.completeNow();
     })));
@@ -591,7 +850,7 @@ class TransportStubTest {
     responder.set(c -> new Stub(200, "<ListBucketResult><EncodingType>url</EncodingType><Contents><Key>%zz</Key>"
       + "</Contents></ListBucketResult>"));
     client.listObjects("bucket", null).eventually(client::close).onComplete(testContext.failing(e -> testContext.verify(() -> {
-      assertInstanceOf(S3ClientException.class, e);
+      assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
       assertTrue(e.getMessage().startsWith("Invalid ListObjectsV2 response"), e.getMessage());
       assertEquals("/bucket?encoding-type=url&list-type=2", last.get().uri);
       testContext.completeNow();
@@ -639,7 +898,7 @@ class TransportStubTest {
     S3Client client = S3Client.create(vertx, options);
     responder.set(c -> new Stub(200, Buffer.buffer(new byte[2048])));
     client.getObject("bucket", "big").eventually(client::close).onComplete(testContext.failing(e -> testContext.verify(() -> {
-      assertInstanceOf(S3ClientException.class, e);
+      assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
       assertEquals("The object is larger than the getObject limit of 1024 bytes (2048 bytes): use getObjectStream, "
         + "or raise S3ClientOptions.maxBufferedObjectSize", e.getMessage());
       testContext.completeNow();
@@ -763,9 +1022,22 @@ class TransportStubTest {
   void xmlResultsOverTheInternalLimitFail(VertxTestContext testContext) {
     responder.set(c -> new Stub(200, Buffer.buffer(new byte[Transport.MAX_BUFFERED_RESPONSE_SIZE + 1])));
     expectFailure(testContext, e -> {
-      assertInstanceOf(S3ClientException.class, e);
+      assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
       assertEquals("The response body exceeds the limit of 4194304 bytes (Content-Length 4194305)", e.getMessage());
     });
+  }
+
+  /** The result of a write over the limit can't be read: the write may have been applied. */
+  @Test
+  void aWriteWhoseResultIsOverTheLimitLeavesTheOutcomeUnknown(VertxTestContext testContext) {
+    responder.set(c -> new Stub(200, Buffer.buffer(new byte[Transport.MAX_BUFFERED_RESPONSE_SIZE + 1])));
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    client.copyObject("bucket", "source", "bucket", "key").eventually(client::close)
+      .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        assertTrue(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), e::toString);
+        assertTrue(e.getMessage().startsWith("The response body exceeds the limit"), e.getMessage());
+        testContext.completeNow();
+      })));
   }
 
   @Test
@@ -904,7 +1176,7 @@ class TransportStubTest {
       assertEquals(Boolean.TRUE, waiterAfterCancel.get(), "the waiting request was sent before the cancel");
       assertEquals(1, errors.size(), errors.toString());
       assertEquals("The object stream was cancelled", errors.get(0).getMessage());
-      assertInstanceOf(S3ClientException.class, errors.get(0));
+      assertFalse(assertInstanceOf(S3ClientException.class, errors.get(0)).isOutcomeUnknown(), "a read");
       assertEquals(0, ends.get());
       testContext.completeNow();
     })));
@@ -986,7 +1258,7 @@ class TransportStubTest {
     // Anything pending is another test's leak: fail with it rather than take it for this one's
     assertEquals("", NettyLeaks.collect(), "leaks reported before the test");
     Throwable failure = failureOfAPausedStreamWhoseConnectionCloses();
-    assertInstanceOf(S3ClientException.class, failure);
+    assertFalse(assertInstanceOf(S3ClientException.class, failure).isOutcomeUnknown(), "a read");
     assertEquals("The object stream failed: Connection was closed", failure.getMessage());
     assertEquals("", NettyLeaks.collect(), "leaks reported once the connection closed");
   }
@@ -1234,6 +1506,22 @@ class TransportStubTest {
     /** With {@link #chunked()}: sends the body but never ends the response. */
     Stub withholdEnd() {
       withholdEnd = true;
+      return this;
+    }
+
+    boolean closeConnection;
+
+    /** Closes the connection once the whole request is read, instead of responding. */
+    Stub closeConnection() {
+      closeConnection = true;
+      return this;
+    }
+
+    boolean withholdResponse;
+
+    /** Reads the whole request, then never responds. */
+    Stub withholdResponse() {
+      withholdResponse = true;
       return this;
     }
 

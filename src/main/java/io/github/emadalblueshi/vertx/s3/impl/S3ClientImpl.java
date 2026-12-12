@@ -125,7 +125,7 @@ public final class S3ClientImpl implements S3Client {
         try {
           return caller.succeeded(ResponseParsers.listBuckets(response.body));
         } catch (XmlParseException e) {
-          return caller.failed(new S3ClientException("Invalid ListBuckets response: " + e.getMessage(), e));
+          return caller.failed(S3ClientException.outcomeKnown("Invalid ListBuckets response: " + e.getMessage(), e));
         }
       });
   }
@@ -159,11 +159,12 @@ public final class S3ClientImpl implements S3Client {
         try {
           result = ResponseParsers.listObjects(response.body);
         } catch (XmlParseException e) {
-          return caller.failed(new S3ClientException("Invalid ListObjectsV2 response: " + e.getMessage(), e));
+          return caller.failed(S3ClientException.outcomeKnown("Invalid ListObjectsV2 response: " + e.getMessage(), e));
         }
         if (result.isTruncated() && result.getNextContinuationToken() == null) {
           // Returned as is, a "while (truncated)" paging loop would restart from page 1 forever
-          return caller.failed(new S3ClientException("ListObjectsV2 response is truncated but has no continuation token", null));
+          return caller.failed(S3ClientException.outcomeKnown(
+            "ListObjectsV2 response is truncated but has no continuation token", null));
         }
         return caller.succeeded(result);
       });
@@ -263,11 +264,11 @@ public final class S3ClientImpl implements S3Client {
         : caller.<io.vertx.core.file.FileProps>failed(fileProblem("Cannot read the file " + filename, props.cause())))
       .compose(props -> {
         if (!props.isRegularFile()) {
-          return caller.failed(new S3ClientException("Not a regular file: " + filename, null));
+          return caller.failed(S3ClientException.outcomeKnown("Not a regular file: " + filename, null));
         }
         if (props.size() > MultipartRequests.MAX_OBJECT_SIZE) {
-          return caller.failed(new S3ClientException("The file is larger than 5 TiB, the largest S3 object: " + filename,
-            null));
+          return caller.failed(S3ClientException.outcomeKnown(
+            "The file is larger than 5 TiB, the largest S3 object: " + filename, null));
         }
         long size = props.size();
         int partSize = MultipartRequests.partSizeFor(size, minPartSize, maxParts);
@@ -279,7 +280,7 @@ public final class S3ClientImpl implements S3Client {
             !config.tls, open)))
           .transform(ar -> ar.succeeded() ? caller.succeeded(ar.result())
             : caller.<String>failed(ar.cause() instanceof S3Exception ? ar.cause()
-              : fileProblem("Reading the file " + filename + " failed", ar.cause())));
+              : FileUpload.readFailure(filename, ar.cause(), false)));
       })));
   }
 
@@ -287,7 +288,7 @@ public final class S3ClientImpl implements S3Client {
   private Future<String> start(ContextSupport.Caller caller, ActiveUpload upload) {
     synchronized (this) {
       if (shutdown != null) {
-        return caller.failed(new S3ClientException("The S3 client is closed", null));
+        return caller.failed(S3ClientException.outcomeKnown("The S3 client is closed", null));
       }
       uploads.add(upload);
     }
@@ -295,7 +296,7 @@ public final class S3ClientImpl implements S3Client {
   }
 
   private static S3ClientException fileProblem(String message, Throwable cause) {
-    return new S3ClientException(message + ": " + cause.getMessage(), cause);
+    return S3ClientException.outcomeKnown(message + ": " + cause.getMessage(), cause);
   }
 
   @Override
@@ -304,7 +305,7 @@ public final class S3ClientImpl implements S3Client {
     int limit = config.maxBufferedObjectSize;
     return call(caller, objectProblem(bucket, key), () -> transport.execute(caller,
         S3Request.object(HttpMethod.GET, bucket, key, List.of(), null), limit,
-        size -> new S3ClientException("The object is larger than the getObject limit of " + limit + " bytes"
+        size -> S3ClientException.outcomeKnown("The object is larger than the getObject limit of " + limit + " bytes"
           + (size >= 0 ? " (" + size + " bytes)" : "") + ": use getObjectStream, or raise "
           + "S3ClientOptions.maxBufferedObjectSize", null)))
       .map(response -> response.body);
@@ -370,7 +371,7 @@ public final class S3ClientImpl implements S3Client {
         } catch (S3ServiceException e) {
           return caller.failed(e);
         } catch (XmlParseException e) {
-          return caller.failed(new S3ClientException("Invalid CopyObject response: " + e.getMessage(), e));
+          return caller.failed(S3ClientException.outcomeUnknown("Invalid CopyObject response: " + e.getMessage(), e));
         }
       });
   }
@@ -388,7 +389,7 @@ public final class S3ClientImpl implements S3Client {
       }
     }
     List<Map.Entry<String, String>> createHeaders = headers;
-    return call(caller, problem, () -> createUpload(caller, bucket, key, createHeaders));
+    return call(caller, problem, () -> createUpload(caller, bucket, key, createHeaders, false));
   }
 
   @Override
@@ -441,7 +442,7 @@ public final class S3ClientImpl implements S3Client {
         try {
           result = ResponseParsers.listPartsPage(response.body);
         } catch (XmlParseException e) {
-          return caller.failed(new S3ClientException("Invalid ListParts response: " + e.getMessage(), e));
+          return caller.failed(S3ClientException.outcomeKnown("Invalid ListParts response: " + e.getMessage(), e));
         }
         parts.addAll(result.parts);
         if (!result.truncated) {
@@ -449,11 +450,11 @@ public final class S3ClientImpl implements S3Client {
         }
         // Without these guards, a server that doesn't advance would make the client loop forever
         if (result.nextPartNumberMarker == null || result.nextPartNumberMarker <= marker) {
-          return caller.failed(new S3ClientException("ListParts response is truncated but its next part number "
+          return caller.failed(S3ClientException.outcomeKnown("ListParts response is truncated but its next part number "
             + "marker doesn't advance", null));
         }
         if (page >= maxPages) {
-          return caller.failed(new S3ClientException("ListParts returned more than " + maxPages + " pages", null));
+          return caller.failed(S3ClientException.outcomeKnown("ListParts returned more than " + maxPages + " pages", null));
         }
         return partsPage(caller, bucket, key, uploadId, pageSize, result.nextPartNumberMarker, page + 1, maxPages, parts);
       });
@@ -497,7 +498,8 @@ public final class S3ClientImpl implements S3Client {
         try {
           result = ResponseParsers.listMultipartUploadsPage(response.body);
         } catch (XmlParseException e) {
-          return caller.failed(new S3ClientException("Invalid ListMultipartUploads response: " + e.getMessage(), e));
+          return caller.failed(S3ClientException.outcomeKnown("Invalid ListMultipartUploads response: " + e.getMessage(),
+            e));
         }
         uploads.addAll(result.uploads);
         if (!result.truncated) {
@@ -505,12 +507,13 @@ public final class S3ClientImpl implements S3Client {
         }
         if (result.nextKeyMarker == null
           || (result.nextKeyMarker.equals(keyMarker) && Objects.equals(result.nextUploadIdMarker, uploadIdMarker))) {
-          return caller.failed(new S3ClientException("ListMultipartUploads response is truncated but its next "
+          return caller.failed(S3ClientException.outcomeKnown("ListMultipartUploads response is truncated but its next "
             + "markers don't advance", null));
         }
         if (page >= maxPages) {
-          return caller.failed(new S3ClientException("More than " + (maxPages * pageSize) + " multipart uploads are "
-            + "open" + (prefix == null || prefix.isEmpty() ? "" : " under this prefix") + ": list a narrower prefix", null));
+          return caller.failed(S3ClientException.outcomeKnown("More than " + (maxPages * pageSize) + " multipart uploads "
+            + "are open" + (prefix == null || prefix.isEmpty() ? "" : " under this prefix") + ": list a narrower prefix",
+            null));
         }
         return uploadsPage(caller, bucket, prefix, pageSize, result.nextKeyMarker, result.nextUploadIdMarker, page + 1,
           maxPages, uploads);
@@ -526,15 +529,22 @@ public final class S3ClientImpl implements S3Client {
       .map(response -> response.headers.get(HttpHeaders.ETAG));
   }
 
+  /**
+   * CreateMultipartUpload; {@code inUpload} for the one of an upload from a stream or a file, whose
+   * failure leaves that upload's outcome known (see {@link S3Request#inUpload()}).
+   */
   Future<String> createUpload(ContextSupport.Caller caller, String bucket, String key,
-                              List<Map.Entry<String, String>> headers) {
-    return transport.execute(caller,
-        new S3Request(HttpMethod.POST, bucket, key, List.of(Map.entry("uploads", "")), headers, null))
+                              List<Map.Entry<String, String>> headers, boolean inUpload) {
+    S3Request create = new S3Request(HttpMethod.POST, bucket, key, List.of(Map.entry("uploads", "")), headers, null);
+    S3Request request = inUpload ? create.inUpload() : create;
+    return transport.execute(caller, request)
       .compose(response -> {
         try {
           return caller.succeeded(ResponseParsers.createMultipartUpload(response.body));
         } catch (XmlParseException e) {
-          return caller.failed(new S3ClientException("Invalid CreateMultipartUpload response: " + e.getMessage(), e));
+          // An upload was created, but its id can't be read
+          return caller.failed(Transport.clientException(request, true, "Invalid CreateMultipartUpload response: "
+            + e.getMessage(), e));
         }
       });
   }
@@ -547,12 +557,15 @@ public final class S3ClientImpl implements S3Client {
       S3Request.object(HttpMethod.PUT, bucket, key, headers, null).withPayloadHash(payloadHash), body, length);
   }
 
-  /** UploadPart with {@code length} bytes streamed from {@code body}; {@code payloadHash} is required. */
+  /**
+   * UploadPart with {@code length} bytes streamed from {@code body}; {@code payloadHash} is
+   * required. Its failure leaves the upload's outcome known (see {@link S3Request#inUpload()}).
+   */
   Transport.StreamedExchange uploadPartStreamed(ContextSupport.Caller caller, String bucket, String key, String uploadId,
                                                 int partNumber, ReadStream<Buffer> body, long length, String payloadHash) {
     return transport.executeStreamed(caller, new S3Request(HttpMethod.PUT, bucket, key,
         List.of(Map.entry("partNumber", Integer.toString(partNumber)), Map.entry("uploadId", uploadId)), List.of(), null)
-      .withPayloadHash(payloadHash), body, length);
+      .withPayloadHash(payloadHash).inUpload(), body, length);
   }
 
   Future<String> completeUpload(ContextSupport.Caller caller, String bucket, String key, String uploadId,
@@ -561,7 +574,7 @@ public final class S3ClientImpl implements S3Client {
     try {
       body = MultipartRequests.completeBody(parts);
     } catch (IllegalArgumentException e) {
-      return caller.failed(new S3ClientException(e.getMessage(), e));
+      return caller.failed(S3ClientException.outcomeKnown(e.getMessage(), e));
     }
     return sendComplete(caller, bucket, key, uploadId, body);
   }
@@ -576,7 +589,8 @@ public final class S3ClientImpl implements S3Client {
         } catch (S3ServiceException e) {
           return caller.failed(e);
         } catch (XmlParseException e) {
-          return caller.failed(new S3ClientException("Invalid CompleteMultipartUpload response: " + e.getMessage(), e));
+          return caller.failed(S3ClientException.outcomeUnknown("Invalid CompleteMultipartUpload response: "
+            + e.getMessage(), e));
         }
       });
   }
@@ -671,10 +685,10 @@ public final class S3ClientImpl implements S3Client {
    */
   private <T> Future<T> call(ContextSupport.Caller caller, String problem, Supplier<Future<T>> operation) {
     if (shutdown != null) {
-      return caller.failed(new S3ClientException("The S3 client is closed", null));
+      return caller.failed(S3ClientException.outcomeKnown("The S3 client is closed", null));
     }
     if (problem != null) {
-      return caller.failed(new S3ClientException(problem, null));
+      return caller.failed(S3ClientException.outcomeKnown(problem, null));
     }
     return caller.bind(operation.get());
   }

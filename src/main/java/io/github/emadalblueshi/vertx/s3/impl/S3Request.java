@@ -27,14 +27,21 @@ final class S3Request {
    * or {@code null} to let the transport decide by the payload-signing policy.
    */
   final String payloadHash;
+  /**
+   * Whether the outcome is unknown when this request was sent (its whole body handed to the
+   * transport) and its result wasn't read: {@code true} for a request that could change stored
+   * state (PUT, POST, DELETE), {@code false} for a read (GET, HEAD) and for a request
+   * {@linkplain #inUpload() of an upload's own}.
+   */
+  final boolean unknownIfUnread;
 
   S3Request(HttpMethod method, String bucket, String key, List<Map.Entry<String, String>> query,
             List<Map.Entry<String, String>> headers, Buffer body) {
-    this(method, bucket, key, query, headers, body, null);
+    this(method, bucket, key, query, headers, body, null, method != HttpMethod.GET && method != HttpMethod.HEAD);
   }
 
   private S3Request(HttpMethod method, String bucket, String key, List<Map.Entry<String, String>> query,
-                    List<Map.Entry<String, String>> headers, Buffer body, String payloadHash) {
+                    List<Map.Entry<String, String>> headers, Buffer body, String payloadHash, boolean unknownIfUnread) {
     this.method = Objects.requireNonNull(method, "method");
     if (key != null && bucket == null) {
       throw new IllegalArgumentException("a key needs a bucket");
@@ -45,11 +52,22 @@ final class S3Request {
     this.headers = List.copyOf(headers);
     this.body = body;
     this.payloadHash = payloadHash;
+    this.unknownIfUnread = unknownIfUnread;
   }
 
   /** This request with the body's SHA-256 already computed ({@code null}: let the transport decide). */
   S3Request withPayloadHash(String sha256Hex) {
-    return new S3Request(method, bucket, key, query, headers, body, sha256Hex);
+    return new S3Request(method, bucket, key, query, headers, body, sha256Hex, unknownIfUnread);
+  }
+
+  /**
+   * This request as a part or the CreateMultipartUpload of an upload from a stream or a file
+   * ({@code putObject(ReadStream)}, {@code putFile}): only the upload's PutObject or
+   * CompleteMultipartUpload can store the object, so whatever happens to this request, the upload's
+   * outcome stays known until one of them is sent (a failed upload is aborted).
+   */
+  S3Request inUpload() {
+    return new S3Request(method, bucket, key, query, headers, body, payloadHash, false);
   }
 
   /** A service-level request without query, headers or body. */

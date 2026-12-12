@@ -20,7 +20,9 @@ plus a presigner. **Not** a clone of the AWS SDK.
 - `S3ClientException.isOutcomeUnknown()` (owner decisions, 2026-12-04 and 2026-12-11), in
   `1.0.0-RC.3`: `true` only when a request that could change stored state was sent and its result
   wasn't read; `false` for argument errors, a closed client, failures before sending, aborted
-  uploads (nothing stored) and read failures.
+  uploads (nothing stored) and read failures. The public factories
+  `S3ClientException.outcomeUnknown(String, Throwable)` and `outcomeKnown(String, Throwable)` set
+  it; the constructor leaves it `true` (owner decision, 2026-12-12).
 - `putObject` from a stream or file. Multipart is used internally, only when required, through
   the same operations as the public multipart API below.
 - Multipart uploads of large files uploaded directly by browser and mobile clients (owner
@@ -63,9 +65,10 @@ Every change is checked against these. A violation is a bug, however old, fixed 
   bounded by the connection idle timeout, which the docs require in production; any exception is
   a recorded known issue.
 - **R2. Every failure tells the truth:** not stored, stored or unknown, never confused;
-  distinguishable without parsing a message; the docs say how to resolve unknown. Today only an
-  `S3ClientException`'s message tells "not stored" from "unknown":
-  `S3ClientException.isOutcomeUnknown()` closes that remaining gap in `1.0.0-RC.3`.
+  distinguishable without parsing a message; the docs say how to resolve unknown. An
+  `S3ClientException` tells "not stored" from "unknown" with `isOutcomeUnknown()` (since
+  `1.0.0-RC.3`); its javadoc and the manual's "Errors" section say how to resolve an unknown
+  outcome.
 - **R3. Every message follows its delivery guarantee:** not applicable (the library delivers no
   messages).
 - **R4. Every resource is released:** connections, streams, file handles, buffers, timers and
@@ -510,7 +513,17 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   closed client). Redirects are never followed. `S3Exception` extends `VertxException`;
   `S3ServiceException` carries no stack trace (as Vert.x's server-reported errors) but keeps
   suppressed exceptions (it overrides `fillInStackTrace()` rather than using Vert.x's
-  `noStackTrace` flag, which also drops them), while `S3ClientException` keeps both.
+  `noStackTrace` flag, which also drops them), while `S3ClientException` keeps both. The library
+  creates every `S3ClientException` through `S3ClientException.outcomeUnknown` or `outcomeKnown`,
+  never a constructor (owner decision, 2026-12-12; `PackagePolicyTest` enforces it): unknown only
+  when a request that could change stored state was sent and its result wasn't read. A request
+  counts as sent once its whole body has been handed to the transport (`end()` for a buffered
+  request, the final write for a streamed one; owner decision, 2026-12-12): one reset before that
+  can't be stored, as its `Content-Length` isn't met. `impl.S3Request.unknownIfUnread` is `true`
+  for PUT, POST and DELETE, and `false` for GET and HEAD and for the parts and
+  CreateMultipartUpload of `putObject(ReadStream)` and `putFile` (`S3Request.inUpload()`). A
+  write's `2xx` result that can't be read to its end (over the 4 MiB limit) is unknown: `false`
+  must mean nothing was stored (owner decision, 2026-12-12).
 
 ## Presigned URLs
 - A synchronous `@VertxGen` API returning the URL as a `String`, with no `Future`. It's usable
@@ -678,7 +691,10 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   the API, `impl` or `examples` package; API types are public and `S3`-prefixed; no API
   signature mentions an impl type; impl classes are package-private unless allowlisted; the
   module exports only the API package; API names don't clash with JDK or Vert.x public types;
-  every public API interface is `@VertxGen`.
+  every public API interface is `@VertxGen`. Its R2 guard scans the main sources: no
+  `new S3ClientException(` or `S3ClientException::new` outside `S3ClientException.java`, no
+  `VertxException.noStackTrace` called through or statically imported from an `S3`-prefixed
+  exception, and no main class extending `S3ClientException`; controls show it catches each.
 - The signer has unit tests against the AWS SigV4 test suite, vendored from botocore under
   `src/test/resources/aws4-testsuite` (Apache-2.0, with its LICENSE and NOTICE; don't edit the
   vectors). S3-specific rules are unit-tested and verified against Silo, which checks signatures

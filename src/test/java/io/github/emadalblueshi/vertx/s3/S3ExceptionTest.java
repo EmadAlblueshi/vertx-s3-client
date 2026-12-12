@@ -1,10 +1,17 @@
 package io.github.emadalblueshi.vertx.s3;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.util.Collections;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
@@ -42,5 +49,45 @@ class S3ExceptionTest {
     assertTrue(e.getStackTrace().length > 0);
     assertEquals(S3ExceptionTest.class.getName(), e.getStackTrace()[0].getClassName());
     assertSame(cause, e.getCause());
+  }
+
+  /** The constructor leaves the outcome unknown: the conservative default. */
+  @Test
+  void clientExceptionConstructorLeavesTheOutcomeUnknown() {
+    assertTrue(new S3ClientException("failed", null).isOutcomeUnknown());
+  }
+
+  @Test
+  void clientExceptionFactoriesSetTheOutcomeAndKeepMessageCauseAndStackTrace() {
+    IllegalStateException cause = new IllegalStateException("boom");
+    S3ClientException unknown = S3ClientException.outcomeUnknown("lost", cause);
+    S3ClientException known = S3ClientException.outcomeKnown("invalid", null);
+    assertTrue(unknown.isOutcomeUnknown());
+    assertFalse(known.isOutcomeUnknown());
+    assertEquals("lost", unknown.getMessage());
+    assertSame(cause, unknown.getCause());
+    assertEquals("invalid", known.getMessage());
+    assertNull(known.getCause());
+    for (S3ClientException e : List.of(unknown, known)) {
+      // The factory's frame, then its caller's
+      assertEquals(S3ClientException.class.getName(), e.getStackTrace()[0].getClassName());
+      assertEquals(S3ExceptionTest.class.getName(), e.getStackTrace()[1].getClassName());
+    }
+  }
+
+  @Test
+  void clientExceptionOutcomeSurvivesSerialization() throws Exception {
+    for (S3ClientException e : List.of(S3ClientException.outcomeUnknown("lost", null),
+      S3ClientException.outcomeKnown("invalid", null))) {
+      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+      try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+        out.writeObject(e);
+      }
+      try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+        S3ClientException read = (S3ClientException) in.readObject();
+        assertEquals(e.isOutcomeUnknown(), read.isOutcomeUnknown(), e.getMessage());
+        assertEquals(e.getMessage(), read.getMessage());
+      }
+    }
   }
 }

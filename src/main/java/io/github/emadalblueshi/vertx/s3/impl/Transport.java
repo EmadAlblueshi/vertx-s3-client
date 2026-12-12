@@ -1,6 +1,8 @@
 package io.github.emadalblueshi.vertx.s3.impl;
 
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongFunction;
 
 import io.github.emadalblueshi.vertx.s3.S3ClientException;
@@ -45,7 +47,12 @@ import io.vertx.core.streams.ReadStream;
  *   ended, the cancellation's own outcome is ignored.</li>
  *   <li>Non-2xx responses fail with {@code S3ServiceException} ({@link ErrorMapper}), which never
  *   contains the client's secrets or the request's {@code Authorization} value
- *   ({@link Redaction}); everything else fails with {@link S3ClientException}.</li>
+ *   ({@link Redaction}); everything else fails with {@link S3ClientException}, whose outcome is
+ *   unknown when a request that could change stored state ({@link S3Request#unknownIfUnread}) was
+ *   sent and its result wasn't read. A request counts as sent once its whole body has been handed
+ *   to the transport: at {@code send}, its {@code end()}, for a buffered request; at its final
+ *   write for a streamed one. A request reset before that can't be stored, as its
+ *   {@code Content-Length} isn't met.</li>
  *   <li>The HTTP client is registered with a scope of its own ({@link ContextSupport#createOwned}),
  *   not with the creating verticle's context or the {@code Vertx} instance, so only
  *   {@link #close()} closes it: when undeploy or {@code Vertx.close()} closes the S3 client, its
@@ -75,10 +82,15 @@ final class Transport {
     this.signer = new S3SignatureV4(config.region, config.clock);
   }
 
-  /** Sends {@code request} and buffers a response of at most {@link #MAX_BUFFERED_RESPONSE_SIZE}. */
+  /**
+   * Sends {@code request} and buffers a response of at most {@link #MAX_BUFFERED_RESPONSE_SIZE}.
+   * A write's successful result over that limit leaves its outcome unknown: a known outcome must
+   * mean nothing was stored, and a {@code 2xx} that can't be read to its end may mean it was
+   * (owner decision, 2026-12-12).
+   */
   Future<S3Response> execute(ContextSupport.Caller caller, S3Request request) {
     return execute(caller, request, MAX_BUFFERED_RESPONSE_SIZE,
-      size -> new S3ClientException("The response body exceeds the limit of " + MAX_BUFFERED_RESPONSE_SIZE
+      size -> clientException(request, true, "The response body exceeds the limit of " + MAX_BUFFERED_RESPONSE_SIZE
         + " bytes" + (size >= 0 ? " (Content-Length " + size + ")" : ""), null));
   }
 
@@ -90,7 +102,8 @@ final class Transport {
    */
   Future<S3Response> execute(ContextSupport.Caller caller, S3Request request, int limit,
                              LongFunction<S3ClientException> tooLarge) {
-    return recover(caller, caller.onContext(() -> open(caller, request).compose(response -> {
+    AtomicBoolean sent = new AtomicBoolean();
+    return recover(caller, request, sent::get, caller.onContext(() -> open(caller, request, sent).compose(response -> {
       if (!isSuccess(response)) {
         return failWithError(caller, response);
       }
@@ -109,7 +122,8 @@ final class Transport {
    * the body and the end queued.
    */
   Future<HttpClientResponse> stream(ContextSupport.Caller caller, S3Request request) {
-    return recover(caller, caller.onContext(() -> open(caller, request).compose(response -> {
+    AtomicBoolean sent = new AtomicBoolean();
+    return recover(caller, request, sent::get, caller.onContext(() -> open(caller, request, sent).compose(response -> {
       if (!isSuccess(response)) {
         return failWithError(caller, response);
       }
@@ -133,19 +147,21 @@ final class Transport {
    */
   StreamedExchange executeStreamed(ContextSupport.Caller caller, S3Request request, ReadStream<Buffer> body, long length) {
     StreamedExchange exchange = new StreamedExchange();
-    exchange.response = recover(caller, caller.onContext(() -> openRequest(caller, request, request.payloadHash, length)
+    exchange.response = recover(caller, request, exchange::sent, caller.onContext(() -> openRequest(caller, request,
+        request.payloadHash, length)
         .compose(httpRequest -> {
           // Failures (including our own resets) are reported through the response Future; without
           // a handler, Vert.x would also log them. Set before attach, which may reset at once.
           httpRequest.exceptionHandler(error -> { });
           exchange.attach(httpRequest);
-          return pipe(body, httpRequest, length, exchange);
+          return pipe(request, body, httpRequest, length, exchange);
         })
         .compose(response -> {
           if (!isSuccess(response)) {
             return failWithError(caller, response);
           }
-          return readBody(caller, response, MAX_BUFFERED_RESPONSE_SIZE, size -> new S3ClientException(
+          // Unknown for a write, as in execute: a 2xx not read to its end may mean it was stored
+          return readBody(caller, response, MAX_BUFFERED_RESPONSE_SIZE, size -> clientException(request, true,
               "The response body exceeds the limit of " + MAX_BUFFERED_RESPONSE_SIZE + " bytes", null))
             .map(responseBody -> new S3Response(response.statusCode(), response.statusMessage(), response.headers(),
               responseBody, redaction(response)));
@@ -161,6 +177,7 @@ final class Transport {
     Future<S3Response> response;
     private HttpClientRequest request;
     private Throwable cause;
+    private boolean sent;
 
     /** Resets the request (now, or as soon as it exists) with {@code cause}; the first cause wins. */
     synchronized void reset(Throwable resetCause) {
@@ -183,24 +200,48 @@ final class Transport {
     synchronized Throwable cause() {
       return cause;
     }
+
+    /**
+     * Records that the request's whole body has been handed to the transport, unless the request
+     * was reset first: a reset request's body is never completed.
+     */
+    synchronized void markSent() {
+      if (cause == null) {
+        sent = true;
+      }
+    }
+
+    /**
+     * Whether the request's whole body has been handed to the transport. Before that, a reset or
+     * a lost connection leaves the request short of its {@code Content-Length}, so it can't be
+     * stored.
+     */
+    synchronized boolean sent() {
+      return sent;
+    }
   }
 
   /** Writes {@code length} bytes of {@code body} to {@code request} with backpressure, and ends it. */
-  private static Future<HttpClientResponse> pipe(ReadStream<Buffer> body, HttpClientRequest request, long length,
-                                                 StreamedExchange exchange) {
+  private static Future<HttpClientResponse> pipe(S3Request s3Request, ReadStream<Buffer> body, HttpClientRequest request,
+                                                 long length, StreamedExchange exchange) {
     long[] sent = {0};
     request.drainHandler(v -> body.resume());
     body.exceptionHandler(exchange::reset);
     body.endHandler(v -> {
       if (sent[0] == length) {
+        exchange.markSent(); // already, unless the body is empty
         request.end();
       } else {
-        exchange.reset(new S3ClientException("The file changed during the upload: " + length + " bytes expected, "
-          + sent[0] + " read", null));
+        // A short body was never sent: known. A longer one met its Content-Length: unknown.
+        exchange.reset(clientException(s3Request, exchange.sent(), "The file changed during the upload: " + length
+          + " bytes expected, " + sent[0] + " read", null));
       }
     });
     body.handler(chunk -> {
       sent[0] += chunk.length();
+      if (sent[0] >= length) {
+        exchange.markSent(); // the final write: marked before it, as it may reach the server
+      }
       request.write(chunk);
       if (request.writeQueueFull()) {
         body.pause();
@@ -248,15 +289,21 @@ final class Transport {
    * Signs and sends {@code request}; the response body is not read yet. Runs on the caller's
    * context: {@link #execute} and {@link #stream} call it there, and a payload hashed on a worker
    * thread resumes there, because the hash Future is bound to the caller's context.
+   *
+   * @param sent set once the request's whole body is handed to the transport, at {@code send}
    */
-  private Future<HttpClientResponse> open(ContextSupport.Caller caller, S3Request request) {
-    return payloadHash(caller, request).compose(payloadHash -> send(caller, request, payloadHash));
+  private Future<HttpClientResponse> open(ContextSupport.Caller caller, S3Request request, AtomicBoolean sent) {
+    return payloadHash(caller, request).compose(payloadHash -> send(caller, request, payloadHash, sent));
   }
 
-  private Future<HttpClientResponse> send(ContextSupport.Caller caller, S3Request request, String payloadHash) {
+  private Future<HttpClientResponse> send(ContextSupport.Caller caller, S3Request request, String payloadHash,
+                                          AtomicBoolean sent) {
     Buffer body = request.body;
     return openRequest(caller, request, payloadHash, body == null ? -1 : body.length())
-      .compose(httpRequest -> body == null ? httpRequest.send() : httpRequest.send(body));
+      .compose(httpRequest -> {
+        sent.set(true);
+        return body == null ? httpRequest.send() : httpRequest.send(body);
+      });
   }
 
   /**
@@ -276,7 +323,7 @@ final class Transport {
       signed = signer.sign(new S3SignatureV4.Request(request.method.name(), hostHeader, path, request.query,
         request.headers, payloadHash), credentials.getAccessKey(), credentials.getSecretKey(), credentials.getSessionToken());
     } catch (IllegalArgumentException e) {
-      return caller.failed(new S3ClientException("Cannot sign the request: " + e.getMessage(), e));
+      return caller.failed(S3ClientException.outcomeKnown("Cannot sign the request: " + e.getMessage(), e));
     }
 
     String query = S3SignatureV4.canonicalQuery(request.query);
@@ -398,10 +445,25 @@ final class Transport {
     }
   }
 
-  /** Wraps any failure that isn't already an {@link S3Exception} in an {@link S3ClientException}. */
-  private static <T> Future<T> recover(ContextSupport.Caller caller, Future<T> future) {
+  /**
+   * Wraps any failure that isn't already an {@link S3Exception} in an {@link S3ClientException}
+   * for {@code request}, which {@code sent} tells was sent or not.
+   */
+  private static <T> Future<T> recover(ContextSupport.Caller caller, S3Request request, BooleanSupplier sent,
+                                       Future<T> future) {
     return future.recover(error -> caller.failed(error instanceof S3Exception ? error
-      : new S3ClientException("S3 request failed: " + error.getMessage(), error)));
+      : clientException(request, sent.getAsBoolean(), "S3 request failed: " + error.getMessage(), error)));
+  }
+
+  /**
+   * The {@link S3ClientException} for a failure that leaves the result of {@code request} unread:
+   * its outcome is unknown if the request could change stored state
+   * ({@link S3Request#unknownIfUnread}) and was {@code sent} (its whole body handed to the
+   * transport), known otherwise.
+   */
+  static S3ClientException clientException(S3Request request, boolean sent, String message, Throwable cause) {
+    return request.unknownIfUnread && sent ? S3ClientException.outcomeUnknown(message, cause)
+      : S3ClientException.outcomeKnown(message, cause);
   }
 
   private static boolean isSuccess(HttpClientResponse response) {

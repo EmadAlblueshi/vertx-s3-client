@@ -1,6 +1,7 @@
 package io.github.emadalblueshi.vertx.s3.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -223,6 +224,7 @@ class CopyObjectStubTest {
         for (AsyncResult<S3CopyObjectResult> result : results) {
           S3ClientException e = assertInstanceOf(S3ClientException.class, result.cause());
           assertTrue(e.getMessage().startsWith("Invalid CopyObject response: "), e.getMessage());
+          assertTrue(e.isOutcomeUnknown(), "copied, but the result is unreadable");
           assertInstanceOf(XmlParseException.class, e.getCause());
         }
         testContext.completeNow();
@@ -287,6 +289,7 @@ class CopyObjectStubTest {
       for (int i = 0; i < attempts.size(); i++) {
         S3ClientException e = assertInstanceOf(S3ClientException.class, attempts.get(i).cause());
         assertEquals(expected.get(i), e.getMessage());
+        assertFalse(e.isOutcomeUnknown(), e.getMessage());
       }
       assertEquals(0, requests.size());
       testContext.completeNow();
@@ -345,6 +348,7 @@ class CopyObjectStubTest {
       .onComplete(testContext.succeeding(result -> testContext.verify(() -> {
         S3ClientException e = assertInstanceOf(S3ClientException.class, result.cause());
         assertEquals("The S3 client is closed", e.getMessage());
+        assertFalse(e.isOutcomeUnknown(), "nothing sent");
         assertEquals(0, requests.size());
         testContext.completeNow();
       })));
@@ -362,6 +366,7 @@ class CopyObjectStubTest {
       .onComplete(testContext.succeeding(result -> testContext.verify(() -> {
         S3ClientException e = assertInstanceOf(S3ClientException.class, result.cause());
         assertTrue(e.getMessage().startsWith("S3 request failed: "), e.getMessage());
+        assertTrue(e.isOutcomeUnknown(), "sent, and its result unread");
         connectionClosed.get().future().onComplete(testContext.succeedingThenComplete());
       })));
   }
@@ -381,7 +386,7 @@ class CopyObjectStubTest {
       .compose(id -> arrived.get().future().compose(v -> vertx.undeploy(id)))
       .compose(v -> started.future().compose(CopyObjectStubTest::settle))
       .onComplete(testContext.succeeding(result -> testContext.verify(() -> {
-        assertInstanceOf(S3ClientException.class, result.cause());
+        assertTrue(assertInstanceOf(S3ClientException.class, result.cause()).isOutcomeUnknown(), "sent, result unread");
         connectionClosed.get().future().onComplete(testContext.succeedingThenComplete());
       })));
   }
@@ -395,6 +400,7 @@ class CopyObjectStubTest {
       .onComplete(testContext.failing(e -> testContext.verify(() -> {
         S3ClientException failure = assertInstanceOf(S3ClientException.class, e);
         assertTrue(failure.getMessage().startsWith("S3 request failed: "), failure.getMessage());
+        assertTrue(failure.isOutcomeUnknown(), "sent, and its result unread");
         assertNotNull(failure.getCause());
         testContext.completeNow();
       })));

@@ -185,7 +185,8 @@ final class ObjectStreamImpl implements S3ObjectStream {
     synchronized (this) {
       wasCancelled = cancelled;
     }
-    fail(wasCancelled ? cancelledException() : new S3ClientException("The object stream failed: " + error.getMessage(), error));
+    fail(wasCancelled ? cancelledException()
+      : S3ClientException.outcomeKnown("The object stream failed: " + error.getMessage(), error));
   }
 
   private void fail(S3ClientException error) {
@@ -215,7 +216,7 @@ final class ObjectStreamImpl implements S3ObjectStream {
   }
 
   private static S3ClientException cancelledException() {
-    return new S3ClientException("The object stream was cancelled", null);
+    return S3ClientException.outcomeKnown("The object stream was cancelled", null);
   }
 
   /** {@code ReadStream}'s pipe, with the Future of {@code to} bound to the context that calls it. */

@@ -22,8 +22,10 @@ import io.vertx.core.streams.ReadStream;
  * Failures are {@link S3Exception}s: an {@link S3ServiceException} when the server returned an
  * error response, an {@link S3ClientException} for everything else (connection, TLS, invalid
  * response, invalid argument, closed client); only the failure of a stream given to
- * {@link #putObject(String, String, ReadStream)} is passed on as it is. The methods returning a
- * Future never throw; failures are reported through the returned Future.
+ * {@link #putObject(String, String, ReadStream)} is passed on as it is. An
+ * {@link S3ClientException} tells through {@link S3ClientException#isOutcomeUnknown()} whether the
+ * change an operation asked for may have been made, and that method says how to find out. The
+ * methods returning a Future never throw; failures are reported through the returned Future.
  * <p>
  * A client is thread-safe and can be shared between verticles. It is bound to the {@code Vertx}
  * it was created with. Created inside a verticle, it is closed automatically when that verticle
@@ -157,8 +159,11 @@ public interface S3Client {
    * {@link #putFile(String, String, String)}). If the stream fails, a part or the completion
    * fails, or the client is closed (see {@link #close()}), the multipart upload is aborted and the
    * Future fails with the original cause (the stream's own exception if the stream failed); an
-   * upload already completing when the client is closed may still finish. With invalid arguments
-   * the stream isn't read and stays paused.
+   * upload already completing when the client is closed may still finish. If the response to
+   * CreateMultipartUpload is lost, the server may have created an upload whose id the client never
+   * got, which the abort can't reach: {@link #listMultipartUploads(String, String)} finds it, and
+   * {@link #abortMultipartUpload(String, String, String)} removes it. With invalid arguments the
+   * stream isn't read and stays paused.
    *
    * @param bucket the bucket name
    * @param key the object key
@@ -194,7 +199,11 @@ public interface S3Client {
    * its SHA-256 first. A file that shrinks during the upload fails it; a file changed in place
    * without changing its length is uploaded as found. On failure, or when the client is closed
    * (see {@link #close()}), the requests in flight are reset and the multipart upload is aborted.
-   * Every file handle is closed. File problems fail with an {@link S3ClientException}.
+   * If the response to CreateMultipartUpload is lost, the server may have created an upload whose
+   * id the client never got, which the abort can't reach:
+   * {@link #listMultipartUploads(String, String)} finds it, and
+   * {@link #abortMultipartUpload(String, String, String)} removes it. Every file handle is closed.
+   * File problems fail with an {@link S3ClientException}.
    *
    * @param bucket the bucket name
    * @param key the object key
@@ -307,7 +316,8 @@ public interface S3Client {
    * <p>
    * If the request was sent but no result could be read (the connection failed, an idle timeout
    * expired, the client was closed, the response was unreadable), the Future fails with an
-   * {@link S3ClientException}, and the copy may or may not have been made. A large copy may send
+   * {@link S3ClientException} whose {@link S3ClientException#isOutcomeUnknown() isOutcomeUnknown()}
+   * is {@code true}: the copy may or may not have been made. A large copy may send
    * nothing until it is done, so an {@code HttpClientOptions} idle timeout shorter than the copy
    * ends it this way. To find out, read the destination with {@link #headObject}. An older object
    * may already have been there: compare the destination's {@code ETag} and {@code Last-Modified}

@@ -1,6 +1,7 @@
 package io.github.emadalblueshi.vertx.s3.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -221,7 +222,7 @@ class MultipartStubTest {
       })
       .eventually(client::close)
       .onComplete(testContext.failing(e -> testContext.verify(() -> {
-        assertInstanceOf(S3ClientException.class, e);
+        assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
         assertEquals("ListParts response is truncated but its next part number marker doesn't advance", e.getMessage());
         testContext.completeNow();
       })));
@@ -238,6 +239,7 @@ class MultipartStubTest {
     client.listParts("bucket", "k", "up-1", 5000)
       .eventually(client::close)
       .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
         assertEquals("ListParts returned more than 2 pages", e.getMessage());
         assertEquals(2, requests.size());
         testContext.completeNow();
@@ -295,6 +297,7 @@ class MultipartStubTest {
       })
       .eventually(client::close)
       .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
         assertEquals("ListMultipartUploads response is truncated but its next markers don't advance", e.getMessage());
         assertEquals(3, requests.size(), "the second listing fails on its second page");
         testContext.completeNow();
@@ -313,10 +316,35 @@ class MultipartStubTest {
     client.listMultipartUploads("bucket", "videos/", 2, 3)
       .eventually(client::close)
       .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
         assertEquals("More than 6 multipart uploads are open under this prefix: list a narrower prefix", e.getMessage());
         assertEquals(3, requests.size());
         testContext.completeNow();
       })));
+  }
+
+  /** An unreadable result of a write leaves the outcome unknown; of a listing, known. */
+  @Test
+  void unreadableResultsLeaveTheOutcomeUnknownForWritesOnly(VertxTestContext testContext) {
+    responder.set(c -> new Reply(200, "<Unexpected/>"));
+    S3Client client = client();
+    List<Future<?>> writes = List.of(
+      client.createMultipartUpload("bucket", "k", null),
+      client.completeMultipartUpload("bucket", "k", "up-1", List.of(new S3CompletedPart(1, "\"e1\""))));
+    List<Future<?>> reads = List.of(client.listParts("bucket", "k", "up-1"), client.listMultipartUploads("bucket", null));
+    Future.join(Future.join(writes), Future.join(reads)).eventually(client::close).onComplete(ar -> testContext.verify(() -> {
+      for (Future<?> call : writes) {
+        S3ClientException e = assertInstanceOf(S3ClientException.class, call.cause(), String.valueOf(call.cause()));
+        assertTrue(e.getMessage().startsWith("Invalid "), e.getMessage());
+        assertTrue(e.isOutcomeUnknown(), e.getMessage());
+      }
+      for (Future<?> call : reads) {
+        S3ClientException e = assertInstanceOf(S3ClientException.class, call.cause(), String.valueOf(call.cause()));
+        assertTrue(e.getMessage().startsWith("Invalid "), e.getMessage());
+        assertFalse(e.isOutcomeUnknown(), e.getMessage());
+      }
+      testContext.completeNow();
+    }));
   }
 
   // --- checks before any request -------------------------------------------------------------------
@@ -336,7 +364,8 @@ class MultipartStubTest {
       client.listMultipartUploads("bucket", "bad\uD800"));
     Future.join(calls).eventually(client::close).onComplete(ar -> testContext.verify(() -> {
       for (Future<?> call : calls) {
-        assertInstanceOf(S3ClientException.class, call.cause(), String.valueOf(call.cause()));
+        assertFalse(assertInstanceOf(S3ClientException.class, call.cause(), String.valueOf(call.cause()))
+          .isOutcomeUnknown(), "nothing sent");
       }
       assertEquals(0, requests.size());
       testContext.completeNow();

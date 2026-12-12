@@ -9,6 +9,7 @@ import java.util.function.Function;
 
 import io.github.emadalblueshi.vertx.s3.S3ClientException;
 import io.github.emadalblueshi.vertx.s3.S3CompletedPart;
+import io.github.emadalblueshi.vertx.s3.S3Exception;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
@@ -30,6 +31,9 @@ import io.vertx.core.http.HttpHeaders;
  *   <li>On any failure, and when the client closes, the requests in flight are reset, and once
  *   they have settled the multipart upload is aborted; the result fails with the original cause (a
  *   failed abort attached as suppressed). Every handle is closed when its range is done.</li>
+ *   <li>The single PutObject reports its own outcome: once its whole body has been handed to the
+ *   transport, a reset by a closed client or a failed file leaves the outcome unknown, as a lost
+ *   connection does; before that, the PUT can't be stored, and the outcome is known.</li>
  * </ul>
  * All state is only touched on the caller's context, where the file handles are opened too.
  */
@@ -56,6 +60,8 @@ final class FileUpload implements ActiveUpload {
   /** Operations in flight: the create, ranges being hashed or sent, the single PUT. */
   private int running;
   private final Map<Integer, Transport.StreamedExchange> exchanges = new HashMap<>();
+  /** The single PutObject's request, once it exists. */
+  private Transport.StreamedExchange singlePut;
   private final List<S3CompletedPart> parts = new ArrayList<>();
   private Throwable failure;
   private boolean finishing;
@@ -90,8 +96,29 @@ final class FileUpload implements ActiveUpload {
 
   @Override
   public Future<Void> abortOnClose() {
-    caller.execute(() -> fail(new S3ClientException("The S3 client was closed during the upload", null)));
+    caller.execute(() -> {
+      String message = "The S3 client was closed during the upload";
+      // Unknown only once the PUT's whole body was handed over: one reset before can't be stored
+      fail(singlePutSent() ? S3ClientException.outcomeUnknown(message, null)
+        : S3ClientException.outcomeKnown(message, null));
+    });
     return result.future().transform(ar -> caller.succeeded(null));
+  }
+
+  /**
+   * The failure of an upload of {@code filename} whose file couldn't be read: its outcome is
+   * unknown only if the file failed once the single PutObject's whole body had been handed to the
+   * transport.
+   */
+  static S3ClientException readFailure(String filename, Throwable cause, boolean outcomeUnknown) {
+    String message = "Reading the file " + filename + " failed: " + cause.getMessage();
+    return outcomeUnknown ? S3ClientException.outcomeUnknown(message, cause)
+      : S3ClientException.outcomeKnown(message, cause);
+  }
+
+  /** Whether the single PutObject was sent: its whole body was handed to the transport. */
+  private boolean singlePutSent() {
+    return singlePut != null && singlePut.sent();
   }
 
   private void single() {
@@ -106,14 +133,17 @@ final class FileUpload implements ActiveUpload {
       if (ar.succeeded()) {
         result.tryComplete(ar.result());
       } else {
-        result.tryFail(failure != null ? failure : ar.cause());
+        // The PUT's own failure, whose outcome only it knows: a close resets it with the close's
+        // failure, but not an empty file's PUT. Only a failed file isn't an S3Exception.
+        Throwable cause = ar.cause();
+        result.tryFail(cause instanceof S3Exception ? cause : readFailure(filename, cause, singlePutSent()));
       }
     });
   }
 
   private void create() {
     running = 1;
-    client.createUpload(caller, bucket, key, headers).onComplete(ar -> {
+    client.createUpload(caller, bucket, key, headers, true).onComplete(ar -> {
       running--;
       if (ar.succeeded()) {
         uploadId = ar.result();
@@ -171,6 +201,9 @@ final class FileUpload implements ActiveUpload {
           ? client.putStreamed(caller, bucket, key, headers, file, length, payloadHash)
           : client.uploadPartStreamed(caller, bucket, key, uploadId, partNumber, file, length, payloadHash);
         exchanges.put(partNumber, exchange);
+        if (partNumber == 0) {
+          singlePut = exchange;
+        }
         if (failure != null) {
           exchange.reset(failure);
         }
@@ -178,8 +211,8 @@ final class FileUpload implements ActiveUpload {
           .compose(response -> {
             String etag = response.headers.get(HttpHeaders.ETAG);
             return etag != null || partNumber == 0 ? caller.succeeded(etag)
-              : caller.<String>failed(new S3ClientException("UploadPart response without an ETag (part " + partNumber
-                + ")", null));
+              : caller.<String>failed(S3ClientException.outcomeKnown("UploadPart response without an ETag (part "
+                + partNumber + ")", null));
           })
           .transform(ar -> {
             exchanges.remove(partNumber);
@@ -207,8 +240,8 @@ final class FileUpload implements ActiveUpload {
         if (read[0] == length) {
           hex.tryComplete(HashUtil.hex(digest.digest()));
         } else {
-          hex.tryFail(new S3ClientException("The file changed during the upload: " + length + " bytes expected at offset "
-            + offset + ", " + read[0] + " read", null));
+          hex.tryFail(S3ClientException.outcomeKnown("The file changed during the upload: " + length
+            + " bytes expected at offset " + offset + ", " + read[0] + " read", null));
         }
       });
       file.handler(chunk -> {

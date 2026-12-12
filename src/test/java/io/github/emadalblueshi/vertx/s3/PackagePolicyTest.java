@@ -37,6 +37,8 @@ import java.util.zip.ZipFile;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import io.vertx.codegen.annotations.VertxGen;
 import io.vertx.core.Future;
@@ -111,6 +113,21 @@ class PackagePolicyTest {
 
   private static final Pattern INTERNAL_API = Pattern.compile(
     "\\bio\\.vertx\\.core\\.internal\\b|\\b(ContextInternal|PromiseInternal|VertxInternal)\\b");
+
+  /** The one source file that may construct an {@link S3ClientException}: its own. */
+  private static final String CLIENT_EXCEPTION_SOURCE = "S3ClientException.java";
+  /** {@code new S3ClientException(}, qualified or not, and {@code S3ClientException::new}. */
+  private static final Pattern CLIENT_EXCEPTION_CONSTRUCTOR = Pattern.compile(
+    "\\bnew\\s+(?:[\\w$]+\\s*\\.\\s*)*S3ClientException\\s*\\(|\\bS3ClientException\\s*::\\s*new\\b");
+  /**
+   * {@code VertxException}'s static {@code noStackTrace}, which returns a plain
+   * {@code VertxException}, called through an {@code S3}-prefixed exception or imported from one.
+   */
+  private static final Pattern NO_STACK_TRACE = Pattern.compile(
+    "\\bimport\\s+static\\s+(?:[\\w$]+\\s*\\.\\s*)*S3\\w*Exception\\s*\\.\\s*(?:noStackTrace|\\*)\\s*;"
+      + "|\\bS3\\w*Exception\\s*\\.\\s*noStackTrace\\b");
+  private static final Pattern CLIENT_EXCEPTION_FACTORY = Pattern.compile(
+    "\\bS3ClientException\\s*\\.\\s*outcome(?:Unknown|Known)\\s*\\(");
 
   private static Path classesRoot;
   private static List<Class<?>> mainClasses;
@@ -299,6 +316,104 @@ class PackagePolicyTest {
     }
     assertTrue(checked > 0, "found no inherited method returning a Future or a Pipe; the guard checks nothing");
     assertTrue(violations.isEmpty(), () -> "Rule-3 guard violations:\n" + String.join("\n", violations));
+  }
+
+  /**
+   * R2 guard: the library builds every {@link S3ClientException} through
+   * {@link S3ClientException#outcomeUnknown} or {@link S3ClientException#outcomeKnown}, so each one
+   * tells whether its outcome is unknown. In main code outside {@code S3ClientException.java}, no
+   * {@code new S3ClientException(...)} (an anonymous subclass included) and no
+   * {@code S3ClientException::new}; nowhere a call to {@code VertxException}'s static
+   * {@code noStackTrace} through an {@code S3}-prefixed exception, or a static import of it from
+   * one; and no main class extends {@code S3ClientException}. Comments and string literals are
+   * ignored.
+   */
+  @Test
+  void clientExceptionsComeOnlyFromTheFactories() throws IOException {
+    assertTrue(Files.isDirectory(MAIN_SOURCES), "run from the Maven base directory; missing " + MAIN_SOURCES);
+    List<String> violations = new ArrayList<>();
+    int factoryCalls = 0;
+    try (Stream<Path> files = Files.walk(MAIN_SOURCES)) {
+      for (Path file : files.filter(f -> f.toString().endsWith(".java")).collect(Collectors.toList())) {
+        String relative = MAIN_SOURCES.relativize(file).toString().replace(file.getFileSystem().getSeparator(), "/");
+        String source = Files.readString(file);
+        violations.addAll(clientExceptionViolations(relative, source));
+        Matcher factory = CLIENT_EXCEPTION_FACTORY.matcher(stripCommentsAndLiterals(source));
+        while (factory.find()) {
+          factoryCalls++;
+        }
+      }
+    }
+    violations.addAll(clientExceptionSubclasses(mainClasses));
+    assertTrue(factoryCalls > 0, "found no factory call; the guard checks nothing");
+    assertTrue(violations.isEmpty(), () -> "S3ClientException guard violations:\n" + String.join("\n", violations));
+  }
+
+  /** The guard's violations in one main source file, named {@code relative} to the main sources. */
+  static List<String> clientExceptionViolations(String relative, String source) {
+    String code = stripCommentsAndLiterals(source);
+    List<String> violations = new ArrayList<>();
+    if (!relative.equals(CLIENT_EXCEPTION_SOURCE)) {
+      Matcher constructor = CLIENT_EXCEPTION_CONSTRUCTOR.matcher(code);
+      while (constructor.find()) {
+        violations.add(relative + ": '" + constructor.group().trim() + "', use S3ClientException.outcomeUnknown"
+          + " or outcomeKnown");
+      }
+    }
+    Matcher noStackTrace = NO_STACK_TRACE.matcher(code);
+    while (noStackTrace.find()) {
+      violations.add(relative + ": '" + noStackTrace.group().trim() + "' returns a VertxException, not an "
+        + "S3ClientException");
+    }
+    return violations;
+  }
+
+  /** The guard's violations among {@code types}: each class extending {@link S3ClientException}. */
+  static List<String> clientExceptionSubclasses(List<Class<?>> types) {
+    List<String> violations = new ArrayList<>();
+    for (Class<?> type : types) {
+      if (type != S3ClientException.class && S3ClientException.class.isAssignableFrom(type)) {
+        violations.add(type.getName() + ": extends S3ClientException, whose constructor bypasses the factories");
+      }
+    }
+    return violations;
+  }
+
+  /** Controls for the guard: each snippet, in an impl source, is one violation. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+    "throw new S3ClientException(\"x\", null);",
+    "throw new io.github.emadalblueshi.vertx.s3.S3ClientException(\"x\", cause);",
+    "Throwable t = new S3ClientException(\"x\", null) { };",
+    "BiFunction<String, Throwable, S3ClientException> f = S3ClientException::new;",
+    "Throwable t = S3ClientException.noStackTrace(\"x\");",
+    "Throwable t = S3Exception.noStackTrace(\"x\", cause);",
+    "Throwable t = S3ServiceException . noStackTrace(cause);",
+    "import static io.github.emadalblueshi.vertx.s3.S3ClientException.noStackTrace;",
+    "import static io.github.emadalblueshi.vertx.s3.S3ClientException.*;"})
+  void clientExceptionGuardCatchesEveryWayAround(String snippet) {
+    assertEquals(1, clientExceptionViolations("impl/Example.java", snippet).size(), snippet);
+  }
+
+  /** Controls for the guard: comments, string literals, the factories and the class itself pass. */
+  @Test
+  void clientExceptionGuardPassesCommentsLiteralsAndTheFactories() {
+    String source = "// throw new S3ClientException(\"x\", null);\n"
+      + "/* S3ClientException.noStackTrace(\"x\") */\n"
+      + "String s = \"new S3ClientException(\";\n"
+      + "Throwable t = S3ClientException.outcomeKnown(\"x\", null);\n"
+      + "Throwable u = S3ClientException.outcomeUnknown(\"x\", null);\n";
+    assertEquals(List.of(), clientExceptionViolations("impl/Example.java", source));
+    assertEquals(List.of(), clientExceptionViolations(CLIENT_EXCEPTION_SOURCE,
+      "return new S3ClientException(false, message, cause);"));
+  }
+
+  /** Control for the guard's class check: a subclass is a violation; the class itself isn't. */
+  @Test
+  void clientExceptionGuardCatchesASubclass() {
+    Class<?> subclass = new S3ClientException("x", null) { }.getClass();
+    assertEquals(List.of(subclass.getName() + ": extends S3ClientException, whose constructor bypasses the factories"),
+      clientExceptionSubclasses(List.of(S3ClientException.class, S3Exception.class, subclass)));
   }
 
   /**

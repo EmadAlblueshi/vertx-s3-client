@@ -11,6 +11,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import io.github.emadalblueshi.vertx.s3.S3Client;
+import io.github.emadalblueshi.vertx.s3.S3ClientException;
 import io.github.emadalblueshi.vertx.s3.S3ClientOptions;
 import io.github.emadalblueshi.vertx.s3.S3CompletedPart;
 import io.github.emadalblueshi.vertx.s3.S3CopyObjectOptions;
@@ -374,14 +375,24 @@ public class Examples {
       .forEach(bucket -> System.out.println(bucket.getName() + " created " + bucket.getCreationDate())));
   }
 
-  public void handleErrors(S3Client client) {
-    client.listBuckets().onFailure(err -> {
+  public void handleErrors(S3Client client, Buffer report) {
+    client.putObject("my-bucket", "reports/2026/summary.txt", report).onFailure(err -> {
       if (err instanceof S3ServiceException) {
         S3ServiceException e = (S3ServiceException) err;
         System.out.println("S3 error " + e.getErrorCode() + " (HTTP " + e.getStatusCode()
           + "), request id " + e.getRequestId());
+      } else if (err instanceof S3ClientException && ((S3ClientException) err).isOutcomeUnknown()) {
+        // The object may have been stored: read it back before uploading again
+        client.headObject("my-bucket", "reports/2026/summary.txt").onComplete(head -> {
+          if (head.succeeded()) {
+            System.out.println("An object is there: compare its ETag " + head.result().getEtag()
+              + " and Last-Modified " + head.result().getLastModified() + " with the upload's");
+          } else {
+            System.out.println("No object read back: " + head.cause().getMessage());
+          }
+        });
       } else {
-        System.out.println("Request failed: " + err.getMessage());
+        System.out.println("Not stored: " + err.getMessage());
       }
     });
   }

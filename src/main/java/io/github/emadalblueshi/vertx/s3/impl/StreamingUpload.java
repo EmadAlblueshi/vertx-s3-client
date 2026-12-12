@@ -107,7 +107,8 @@ final class StreamingUpload implements ActiveUpload {
   @Override
   public Future<Void> abortOnClose() {
     caller.execute(() -> {
-      fail(new S3ClientException("The S3 client was closed during the upload", null));
+      // Used only if the upload is aborted: a PutObject or completion in flight reports its own
+      fail(S3ClientException.outcomeKnown("The S3 client was closed during the upload", null));
       if (partRequest != null) {
         partRequest.reset(failure);
       }
@@ -169,7 +170,7 @@ final class StreamingUpload implements ActiveUpload {
   /** Ships the current part: the multipart upload is created first if needed. */
   private void ship(boolean last) {
     if (nextPartNumber > maxParts) {
-      fail(new S3ClientException("A streamed upload is limited to " + maxParts + " parts of " + partSize
+      fail(S3ClientException.outcomeKnown("A streamed upload is limited to " + maxParts + " parts of " + partSize
         + " bytes (" + ((long) maxParts * partSize) + " bytes); upload a larger file with putFile", null));
       return;
     }
@@ -180,7 +181,7 @@ final class StreamingUpload implements ActiveUpload {
     digest = null;
     busy = true;
     Future<String> id = uploadId != null ? caller.succeeded(uploadId)
-      : client.createUpload(caller, bucket, key, headers).map(created -> uploadId = created);
+      : client.createUpload(caller, bucket, key, headers, true).map(created -> uploadId = created);
     id.compose(created -> failure != null ? caller.<String>failed(failure) : sendPart(created, partNumber, body, payloadHash))
       .onComplete(ar -> {
         busy = false;
@@ -210,7 +211,8 @@ final class StreamingUpload implements ActiveUpload {
       .compose(response -> {
         String etag = response.headers.get(HttpHeaders.ETAG);
         return etag == null || etag.isEmpty()
-          ? caller.<String>failed(new S3ClientException("UploadPart response without an ETag (part " + partNumber + ")", null))
+          ? caller.<String>failed(S3ClientException.outcomeKnown("UploadPart response without an ETag (part " + partNumber
+            + ")", null))
           : caller.succeeded(etag);
       });
   }

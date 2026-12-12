@@ -1391,9 +1391,9 @@ part uploads. Design decisions (owner, 2026-11-22):
     copied; a `502`, `503` or `504` without an S3 error code may come from a proxy while the copy
     goes on, and counts as unknown. An `S3ClientException` from an argument check or a closed
     client means nothing was sent; any other (connection lost, idle timeout, client closed
-    mid-request, unreadable result) means the outcome is unknown. Today only the message tells
-    these two kinds of `S3ClientException` apart; `S3ClientException.isOutcomeUnknown()` fixes
-    that for the whole library in `1.0.0-RC.3` (see below).
+    mid-request, unreadable result) means the outcome is unknown. Until `1.0.0-RC.3`, only the
+    message tells these two kinds of `S3ClientException` apart;
+    `S3ClientException.isOutcomeUnknown()` fixes that for the whole library (see below).
   - **Every resource is released (R4):** a copy sends no body and holds only a pooled connection.
     Every response, success or error, is read to its end and its connection goes back to the pool,
     open; close, undeploy and connection loss close it. One request leaves no server-side state
@@ -1633,8 +1633,41 @@ part uploads. Design decisions (owner, 2026-11-22):
     impl guard test enforces that (owner decision, 2026-12-12). Factories, not a constructor
     `S3ClientException(String, Throwable, boolean)`: `VertxException`'s public constructor of
     that shape, and `S3Exception`'s protected one, take a `noStackTrace` flag, so the same shape
-    with another meaning would be a trap the compiler can't catch. The transport counts a
-    request as sent once it starts writing it.
+    with another meaning would be a trap the compiler can't catch.
+  - Which failures are unknown (owner decisions, 2026-12-12):
+    - A request counts as sent once its whole body has been handed to the transport (`end()` for
+      a buffered request, the final write for a streamed one), not at its first byte: a PUT reset
+      before its body is complete can't be stored, as its `Content-Length` isn't met, so
+      "unknown" there would be untrue (R2).
+    - DeleteObject, the public AbortMultipartUpload, CreateBucket and DeleteBucket are unknown when
+      sent and unread, like PutObject, CopyObject and CompleteMultipartUpload. The abort of a
+      failed `putObject(ReadStream)` or `putFile` is unknown too when it fails, attached as
+      suppressed; the upload's own failure stays known.
+    - The parts and the CreateMultipartUpload of `putObject(ReadStream)` and `putFile` are known:
+      the upload is aborted. A lost CreateMultipartUpload can leave an upload the abort can't
+      reach, as the client never got its id; the javadoc of both methods and the manual say that
+      `listMultipartUploads` finds it and `abortMultipartUpload` removes it.
+    - A write's `2xx` result over the 4 MiB limit is unknown: `false` must mean nothing was
+      stored, so a PutObject `2xx` the client couldn't finish reading can only be unknown.
+    - "Cannot sign the request" is known: it fails before anything is sent. No test reaches it.
+  - Done on 2026-12-12 (step 5 below): every `S3ClientException` the library creates comes from the
+    factories, which `PackagePolicyTest` enforces, with controls for each way around them. Once a
+    request was sent, its whole body handed to the transport, a result left unread makes the
+    outcome unknown for PUT, POST and DELETE, but not for GET and HEAD, nor for the parts and
+    CreateMultipartUpload of `putObject(ReadStream)` and `putFile`. A file's single PutObject
+    reports its own failure, so a close during an empty file's PUT, which isn't reset, no longer
+    reports a known outcome. `TransportStubTest` runs each of the 18 kinds of operation twice: a
+    TLS handshake the client refuses leaves the outcome known; a connection the stub closes once
+    it has read the whole request leaves it unknown for the 10 writes and known for the 8 reads. A
+    streamed body counts as sent at its final write: cut off before it, the outcome is known;
+    after it, unknown. `StreamingUploadStubTest` covers the uploads, including a part answered
+    without an ETag, a client closed while a file is checked, a file over 5 TiB (sparse) and a file
+    that can't be opened, and the existing stub tests assert the outcome of their failures. The
+    javadoc and the manual's "Errors" section say how to resolve an unknown outcome. In a scratch
+    copy, seven mutations (every failure unknown; nothing ever sent; a streamed request sent at its
+    first byte; the previous single-PUT result; a constructor call, and `noStackTrace` through
+    `S3ClientException`, in impl code; parts not marked as part of an upload) each fail only the
+    tests meant to catch them.
 - **The stalled-server stub, `1.0.0-RC.3`** (owner decision, 2026-12-04): on Vert.x 5.2.3 a
   paused HTTP server drops a paused request's pooled body buffers unreleased when the connection
   closes (Vert.x issue #6589, fixed by PR #6597, merged into the `5.2` branch on 2026-11-26 for
