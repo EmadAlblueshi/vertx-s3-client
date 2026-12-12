@@ -244,9 +244,7 @@ client is closed. Set it with `getHttpClientOptions().setIdleTimeout`, longer th
 silence of your requests: a copy may send nothing until it is done, which takes longer the larger
 the object and the busier the storage, and nothing is read while an object stream is paused by a
 slow consumer. A request cut off by the idle timeout fails, and a cut-off copy's outcome is
-unknown. Known issue (Vert.x 5.2.3, fixed upstream for 5.2.4): when an idle timeout or the storage
-closes the connection of a paused object stream, Vert.x doesn't release the few pooled buffers it
-had already read for it.
+unknown.
 
 *Graceful shutdown.* A client created in a verticle is closed when the verticle is undeployed, and
 any other client when its `Vertx` instance is closed, so closing Vert.x on `SIGTERM` closes the
@@ -258,7 +256,7 @@ cleanup job using `listMultipartUploads` finds the multipart uploads left behind
 whose completion was interrupted, and uploads whose abort didn't finish in time. An upload that
 fails, or is cut off, while the storage or the network has stopped taking its data keeps its
 connection until the idle timeout or the server closes it, and closing Vert.x waits for that (a
-known issue of Vert.x 5.2.3).
+known issue of Vert.x 5.2.3 and 5.2.4).
 
 *Endpoints.* The client can reach the storage at an in-cluster address while presigned URLs point
 to the public one: set `setPublicEndpoint`. The URL's host is signed, so an ingress or proxy in

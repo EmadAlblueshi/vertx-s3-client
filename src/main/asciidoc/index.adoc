@@ -297,10 +297,6 @@ timeout (see "Transport options") or the server closes it.
 {@link examples.Examples#cancelObjectStream}
 ----
 
-Known issue (Vert.x 5.2.3, fixed upstream for 5.2.4): when the connection of a paused object
-stream is closed by anything but `cancel()`, such as an idle timeout or the server, Vert.x doesn't
-release the few pooled buffers it had already read for the stream. `cancel()` releases them.
-
 NOTE: With Mutiny, cancelling the subscription of a `Multi` made from the stream (with
 `MultiHelper.toMulti`, or `toMulti()` on generated bindings) detaches its handlers and resumes the
 stream instead of cancelling it, so the rest of the object is still downloaded. Call `cancel()` on

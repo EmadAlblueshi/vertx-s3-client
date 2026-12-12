@@ -52,11 +52,9 @@ import io.vertx.core.http.HttpClientConfig;
 import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
+import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.HttpServerRequest;
 import io.vertx.core.metrics.MetricsOptions;
-import io.vertx.core.net.NetServer;
-import io.vertx.core.net.NetServerOptions;
-import io.vertx.core.net.NetSocket;
 import io.vertx.core.net.SocketAddress;
 import io.vertx.core.spi.VertxMetricsFactory;
 import io.vertx.core.spi.metrics.ClientMetrics;
@@ -657,20 +655,19 @@ class StreamingUploadStubTest {
   /**
    * Memory stays at a few chunks: against a server that stops reading, the 64 MiB range is paused
    * long before it has been read, because nothing but the sockets and the write queue hold it.
-   * Closing the client then completes, and every file handle is closed. The server is a TCP server
-   * that pauses every connection: an HTTP server holding a paused request's body in pooled buffers
-   * drops them without releasing them when the connection closes, which Netty's leak detection
-   * reports (Vert.x 5.2.3).
+   * Closing the client then completes, and every file handle is closed. The server is an HTTP
+   * server that pauses every request, so the leak check also covers the body it had queued when
+   * its connection closes (Vert.x issue #6589, fixed in Vert.x 5.2.4).
    * <p>
    * The socket buffers are fixed, so the client's socket, the server's socket and the paused server
    * hold less than {@link #STALL_HELD} together, and the file is read in chunks of
    * {@link #STALL_CHUNK}, more than that: from the first chunk on, bytes stay queued in the client,
-   * whatever the timing. Closing the client resets the request, and Vert.x 5.2.3 closes the
-   * connection of a request reset with bytes queued only once they are written, which never happens
-   * here: the client's idle timeout closes it, and {@code close()} completes then (a known issue,
-   * see "Known issues" in {@code docs/REVAMP_PLAN.md}). The idle timeout may also fire before the
-   * client is closed, even before the file pauses: the test waits for the file to pause or be
-   * closed, and every check holds in either order.
+   * whatever the timing. Closing the client resets the request, and Vert.x closes the connection of
+   * a request reset with bytes queued only once they are written, which never happens here: the
+   * client's idle timeout closes it, and {@code close()} completes then (Vert.x issue #6614, a
+   * known issue, see "Known issues" in {@code docs/REVAMP_PLAN.md}). The idle timeout may also fire
+   * before the client is closed, even before the file pauses: the test waits for the file to pause
+   * or be closed, and every check holds in either order.
    */
   @Test
   void aStalledServerPausesTheFileInsteadOfBuffering(VertxTestContext testContext) {
@@ -744,22 +741,26 @@ class StreamingUploadStubTest {
   /**
    * More than the client's socket, the server's socket and the paused server hold together in the
    * stalled-server tests: twice each socket buffer (Linux doubles the size asked for), and the
-   * reads a paused Vert.x server still queues before it stops reading (16 of at most
-   * {@link #STALL_SERVER_BUFFER}), about 200 KiB in all.
+   * reads a paused Vert.x HTTP server still queues before it stops reading: 16 for the request,
+   * then reads in rounds of at most 16 until at least 8 more wait, so at most 39 of at most
+   * {@link #STALL_SERVER_BUFFER}; about 300 KiB in all.
    */
   private static final int STALL_HELD = 512 * 1024;
   /** File chunk size for the stalled-server tests: more than {@link #STALL_HELD}. */
   private static final int STALL_CHUNK = 1024 * 1024;
   /**
    * The client's idle timeout in the stalled-server tests, in seconds: it closes the connection of
-   * a request reset with bytes queued, which Vert.x 5.2.3 doesn't close otherwise.
+   * a request reset with bytes queued, which Vert.x doesn't close otherwise (Vert.x issue #6614).
    */
   private static final int STALL_IDLE_TIMEOUT_SECONDS = 1;
 
-  /** A TCP server that pauses every connection, so it stops reading at once, with a fixed receive buffer. */
-  private static Future<NetServer> stalledServer(Vertx vertx) {
-    return vertx.createNetServer(new NetServerOptions().setReceiveBufferSize(STALL_SERVER_BUFFER))
-      .connectHandler(NetSocket::pause).listen(0, "localhost");
+  /**
+   * An HTTP server that pauses every request, with a fixed receive buffer: it stops reading once a
+   * few reads are queued (see {@link #STALL_HELD}).
+   */
+  private static Future<HttpServer> stalledServer(Vertx vertx) {
+    return vertx.createHttpServer(new HttpServerOptions().setReceiveBufferSize(STALL_SERVER_BUFFER))
+      .requestHandler(HttpServerRequest::pause).listen(0, "localhost");
   }
 
   private static S3ClientImpl stalledClient(Vertx vertx, int port) {

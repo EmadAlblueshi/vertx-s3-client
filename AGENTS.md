@@ -300,6 +300,15 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   `undeployAbortsTheUploadInProgressOnAWorker`, `undeployAbortsTheUploadInProgressOnAVirtualThread`,
   `closingVertxAbortsTheUploadOfAClientCreatedInAVerticle` and
   `closingVertxAbortsTheUploadOfAClientCreatedOutsideAVerticle`.
+- **On every Vert.x version bump, also re-read two Vert.x internals in the new sources** (owner
+  decision, 2026-12-12): the high-water mark of the `InboundMessageQueue` of an HTTP/1.x client
+  response (in 5.2.4, `MessagePassingQueue.DEFAULT_HIGH_WATER_MARK`: 16), and the number of
+  pending messages at which `VertxConnection.checkAutoRead` stops reading (in 5.2.4: 8).
+  `TransportStubTest.aPausedObjectStreamLeaksNothingWhenItsConnectionCloses` relies on both to
+  have data queued when the connection closes: the paused stream's queue takes 16 of the body's
+  20 one-byte messages, and the connection queues the other 4, fewer than 8, so it reads on to
+  the close. If either changed, adjust the test so that data is still queued at the close; with
+  nothing queued, it would pass without testing anything.
 
 ## No deprecated APIs
 - No deprecated Vert.x or JDK APIs in `src/main` (including `forRemoval` ones). When an API is
@@ -420,17 +429,6 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   The library doesn't work around it (owner decision, 2026-12-04: no workarounds): the docs
   require an idle timeout in production, and the tests of this case set one. Remove this entry
   and the docs' notes once a Vert.x release fixes it (see "Known issues" in the plan).
-- **Known issue: a paused object stream's read-ahead leaks when its connection closes** (Vert.x
-  5.2.3; owner decision, 2026-12-05). Vert.x queues what it reads for a paused response, and 5.2.3
-  drops that queue unreleased when the connection closes (`VertxConnection.handleClosed`). So when
-  an idle timeout, the server or the network closes the connection of a paused `S3ObjectStream`, the
-  pooled buffers already read for it leak. `cancel()` leaks nothing: it resumes the response, so
-  Vert.x drains the queue. The cause of Vert.x issue #6589
-  (https://github.com/eclipse-vertx/vert.x/issues/6589), fixed for 5.2.4 by PR #6597
-  (https://github.com/eclipse-vertx/vert.x/pull/6597), in code that clients and servers share. No
-  workaround: the docs state it where they require an idle timeout, and no test closes the
-  connection of a paused object stream while body data is queued for it until the bump to 5.2.4,
-  which adds one and removes this entry and the docs' notes (see "Known issues" in the plan).
 - Large objects are never buffered in memory. `getObject` (Buffer) is for small objects only and
   is size-capped: it fails with an `S3ClientException` pointing to `getObjectStream` instead of
   buffering a body over the cap. `getObjectStream` streams the body with backpressure.
@@ -716,8 +714,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   `NettyLeaks.collect()` forces two garbage collections (each confirmed by a sentinel reference)
   and makes Netty drain its queue; any leak report fails the class or the run, with Netty's access
   records. `NettyLeakCheckTest` is the control: a buffer leaked on purpose is reported. Netty's
-  leak reports are captured, not printed. A stub server that stops reading is a paused TCP server:
-  Vert.x's HTTP server drops a paused request's pooled body buffers unreleased when the connection
+  leak reports are captured, not printed. A stub server that stops reading is a paused Vert.x HTTP
+  server: since 5.2.4 (Vert.x issue #6589), it releases the body it had queued when its connection
   closes. Such tests fix both socket buffers (client send 64 KiB, server receive 4 KiB) and write
   chunks of 1 MiB, more than the sockets and the paused server can hold, so bytes stay queued from
   the first chunk on whatever the timing (Vert.x's write queue reports full after 16 messages, not

@@ -13,6 +13,7 @@ import java.net.ServerSocket;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -25,6 +26,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 import io.github.emadalblueshi.vertx.s3.NettyLeakCheck;
+import io.github.emadalblueshi.vertx.s3.NettyLeaks;
 import io.github.emadalblueshi.vertx.s3.S3Client;
 import io.github.emadalblueshi.vertx.s3.S3ClientException;
 import io.github.emadalblueshi.vertx.s3.S3ClientOptions;
@@ -42,8 +44,6 @@ import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.HttpServerResponse;
 import io.vertx.core.net.HostAndPort;
-import io.vertx.core.net.NetServerOptions;
-import io.vertx.core.net.NetSocket;
 import io.vertx.core.net.PemKeyCertOptions;
 import io.vertx.core.net.PemTrustOptions;
 import io.vertx.junit5.VertxExtension;
@@ -502,17 +502,20 @@ class TransportStubTest {
 
   /**
    * A streamed request reset while bytes are still queued for a server that stopped reading fails,
-   * and closing the transport completes: Vert.x 5.2.3 closes the connection of a request reset with
-   * bytes queued only once they are written, which never happens here, so closing waits until the
-   * connection's 1 s idle timeout closes it (a known issue, see "Known issues" in
-   * {@code docs/REVAMP_PLAN.md}). One chunk is more than the fixed socket buffers and the paused
-   * server can hold, so bytes are queued whatever the timing. The idle timeout may fire before the
-   * reset, even before the request is open: nothing waits for a step it can preempt, and every
-   * check holds in either order.
+   * and closing the transport completes: Vert.x closes the connection of a request reset with bytes
+   * queued only once they are written, which never happens here, so closing waits until the
+   * connection's 1 s idle timeout closes it (Vert.x issue #6614, a known issue, see "Known issues"
+   * in {@code docs/REVAMP_PLAN.md}). One chunk is more than the fixed socket buffers and the paused
+   * server can hold, so bytes are queued whatever the timing. The server is an HTTP server that
+   * pauses every request, so the leak check also covers the body it had queued when its connection
+   * closes (Vert.x issue #6589, fixed in Vert.x 5.2.4). The idle timeout may fire before the reset,
+   * even before the request is open: nothing waits for a step it can preempt, and every check holds
+   * in either order.
    */
   @Test
   void streamedRequestResetWithBytesQueuedIsClosedByTheIdleTimeout(VertxTestContext testContext) {
-    vertx.createNetServer(new NetServerOptions().setReceiveBufferSize(4 * 1024)).connectHandler(NetSocket::pause)
+    vertx.createHttpServer(new HttpServerOptions().setReceiveBufferSize(4 * 1024))
+      .requestHandler(io.vertx.core.http.HttpServerRequest::pause)
       .listen(0, "localhost")
       .compose(stalled -> {
         S3ClientOptions options = options(stalled.actualPort(), false);
@@ -958,6 +961,64 @@ class TransportStubTest {
     })));
   }
 
+  /**
+   * When the connection of a paused object stream closes while body data is queued for it, Vert.x
+   * releases that data: paranoid leak detection reports nothing (Vert.x issue #6589, fixed in
+   * Vert.x 5.2.4). Nothing depends on timing:
+   * <ul>
+   *   <li>The client's maximum chunk size is 1 byte, so each byte of the 20-byte body is a message
+   *   of its own, however the bytes arrive.</li>
+   *   <li>The stream is paused from the head on and never resumed, so its queue takes the first 16
+   *   messages, up to its high-water mark, and then Vert.x pauses the connection, which queues the
+   *   other 4.</li>
+   *   <li>Vert.x stops reading from a paused connection only once 8 messages are queued, so this
+   *   one reads on, past the body to the stub's close (TCP keeps the order), and closes with 4
+   *   messages queued.</li>
+   * </ul>
+   * The client runs on a {@code Vertx} of its own, closed before the leak check, so nothing that
+   * could hold the queued messages is still reachable.
+   */
+  @Test
+  void aPausedObjectStreamLeaksNothingWhenItsConnectionCloses() throws Exception {
+    NettyLeaks.install();
+    Class<?> detector = Class.forName("io.netty.util.ResourceLeakDetector");
+    assertEquals("PARANOID", String.valueOf(detector.getMethod("getLevel").invoke(null)));
+    // Anything pending is another test's leak: fail with it rather than take it for this one's
+    assertEquals("", NettyLeaks.collect(), "leaks reported before the test");
+    Throwable failure = failureOfAPausedStreamWhoseConnectionCloses();
+    assertInstanceOf(S3ClientException.class, failure);
+    assertEquals("The object stream failed: Connection was closed", failure.getMessage());
+    assertEquals("", NettyLeaks.collect(), "leaks reported once the connection closed");
+  }
+
+  /**
+   * Gets a 20-byte object as a stream, from a client on its own {@code Vertx} with a maximum chunk
+   * size of 1 byte, and never resumes it; the stub sends the body in one chunk, then closes the
+   * connection. Returns the stream's failure once that {@code Vertx} is closed.
+   */
+  private Throwable failureOfAPausedStreamWhoseConnectionCloses() throws Exception {
+    responder.set(c -> new Stub(200, Buffer.buffer(new byte[20])).chunked().thenClose());
+    S3ClientOptions options = options(http.actualPort(), false);
+    options.getHttpClientOptions().setMaxChunkSize(1);
+    Vertx own = Vertx.vertx();
+    try {
+      S3Client client = S3Client.create(own, options);
+      Promise<Throwable> failed = Promise.promise();
+      client.getObjectStream("bucket", "key").onComplete(ar -> {
+        if (ar.succeeded()) {
+          ar.result().exceptionHandler(failed::tryComplete);
+        } else {
+          failed.tryFail(ar.cause());
+        }
+      });
+      Throwable failure = await(failed.future());
+      await(client.close());
+      return failure;
+    } finally {
+      await(own.close());
+    }
+  }
+
   // --- intentional cancellations log nothing ---------------------------------------------------------
 
   /**
@@ -1083,6 +1144,11 @@ class TransportStubTest {
   /** Succeeds once the stub has seen a connection close; no timer involved. */
   private Future<Void> connectionClosed() {
     return connectionClosed.get().future();
+  }
+
+  /** Waits on the test's own thread; the timeout only turns a hang into a failure. */
+  private static <T> T await(Future<T> future) throws Exception {
+    return future.toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
   }
 
   private Transport transport(S3ClientOptions options) {

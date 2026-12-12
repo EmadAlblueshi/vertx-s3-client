@@ -975,7 +975,8 @@ part uploads. Design decisions (owner, 2026-11-22):
   HTTP server keeps a paused request's body in pooled buffers and drops them unreleased when the
   connection closes: `StreamingUploadStubTest`'s stalled server paused every request. It is now a
   TCP server that pauses every connection, with the same backpressure. The full suite, on every
-  container backend, has no leak reports.
+  container backend, has no leak reports. (`1.0.0-RC.3`, on Vert.x 5.2.4, makes it a paused HTTP
+  server again: see "The stalled-server stub, `1.0.0-RC.3`".)
 
 ### Gate 3 — docs (2026-11-26)
 - The README gains "Running in Kubernetes": memory (why large objects are streamed; about 16 MiB per
@@ -1429,7 +1430,8 @@ part uploads. Design decisions (owner, 2026-11-22):
     "Core principles (owner decision, 2026-12-04)" (R1 to R4, R3 not applicable, and the
     no-workarounds rule), the CopyObject conventions, the idle-timeout decision, the copy suites
     with the seven buckets of an External run, and the soak's copies. Checking the guidance found
-    a Vert.x 5.2.3 leak when a paused object stream's connection closes (see "Known issues").
+    a Vert.x 5.2.3 leak when a paused object stream's connection closes (see "Fixed known
+    issues").
   - Long-copy measurement (2026-12-04, a scratch probe, not committed), the input for the docs
     step's idle-timeout guidance. A 512 MiB random object, uploaded with `putFile` (64 parts of
     8 MiB), was copied over HTTP through a TCP proxy that timestamps every read, on Silo
@@ -1635,7 +1637,15 @@ part uploads. Design decisions (owner, 2026-11-22):
   six stub suites passed. `1.0.0-RC.3` removes the workaround after the bump to 5.2.4, which
   carries the fix for #6589 (PR #6597), once the same two runs pass on the released 5.2.4. The
   same fix stops a paused object stream's read-ahead from leaking when its connection closes (see
-  "Known issues").
+  "Fixed known issues").
+  - Done on 2026-12-12 (step 3 below): both stalled servers, `StreamingUploadStubTest.stalledServer`
+    and the one in `TransportStubTest.streamedRequestResetWithBytesQueuedIsClosedByTheIdleTimeout`,
+    are paused Vert.x HTTP servers again, with the same fixed socket buffers, 1 MiB chunks and 1 s
+    idle timeout (for #6614). Each of the three stalled-server tests, run alone three times on
+    JDK 21 under paranoid leak detection: no leak report on the released 5.2.4; on 5.2.3 (a scratch
+    copy with only `vertx.version` changed), the class's leak check reports one leaked buffer in
+    every run, request body the paused server had read, passed by its HTTP decoder to Vert.x's
+    handler.
 - **`S3Client.create` on a closed `Vertx`, `1.0.0-RC.3`** (owner decision, 2026-12-05): it throws
   Vert.x's raw `RejectedExecutionException` ("event executor terminated"), as it already did in
   `1.0.0-RC.1` (checked in a scratch copy, before and after the `HttpClient`'s own scope). It
@@ -1708,7 +1718,7 @@ part uploads. Design decisions (owner, 2026-11-22):
     decision, 2026-12-12): "anywhere in the build", as recorded on 2026-12-11, overstated it.
   - Checked on 2026-12-11: 5.2.4 was tagged and published to Maven Central on 2026-12-09, and
     its BOM manages Netty 4.2.22.Final (5.2.3's: 4.2.20.Final). The tag contains PR #6597, the
-    fix for #6589 (see "Known issues"). #6614 is still open, and 5.2.4 leaves
+    fix for #6589 (see "Fixed known issues"). #6614 is still open, and 5.2.4 leaves
     `VertxConnection.writeClose` unchanged.
   - Bumped on 2026-12-12 (step 2 below): `vertx.version` 5.2.4, through the `vertx-dependencies`
     BOM as before, with no Vert.x or Netty override. Every `io.vertx` jar is 5.2.4 and every Netty
@@ -1799,13 +1809,25 @@ part uploads. Design decisions (owner, 2026-11-22):
   - Removal: when a Vert.x release fixes #6614, the bump to that release runs the reproducer and
     the stalled-server tests without the idle timeout. Once they pass, the bump removes the docs'
     notes, the AGENTS.md entry, this entry and the tests' idle timeout.
-- **A paused object stream's read-ahead leaks when its connection closes** (Vert.x 5.2.3; R4; owner
-  decision, 2026-12-05; found while checking the docs' idle-timeout advice). Vert.x queues the
-  messages it reads for a paused response, and 5.2.3 drops that queue unreleased when the connection
-  closes (`VertxConnection.handleClosed`). So when an idle timeout, the server or the network closes
-  the connection of a paused `S3ObjectStream`, the pooled buffers Vert.x had already read for it
-  leak. `cancel()` leaks nothing: it resumes the response, so Vert.x drains the queue and releases
-  every buffer.
+
+### Fixed known issues
+- **Undeploy and `Vertx.close()` could leave multipart uploads on the server** (found 2026-12-04;
+  also in `1.0.0-RC.1`; R4; fixed in `1.0.0-RC.2`). The client's own close hook and its
+  `HttpClient` were registered on the same context (or on the `Vertx`), and Vert.x's `CloseFuture`
+  closes all of its hooks at once. So the aborts of the uploads in progress failed ("Client is
+  closed", attached as suppressed), and their multipart uploads stayed on the server. Measured in a
+  scratch copy, on all three threading models and on `Vertx.close()`: no abort reached the server,
+  while with an explicit `close()` every one did. Fixed by the client owning its `HttpClient`'s
+  lifecycle (owner decision, 2026-12-04): see "Known bug in `1.0.0-RC.1`: undeploy and
+  `Vertx.close()` didn't abort uploads" under "Release sequence after 1.0.0-RC.1".
+- **A paused object stream's read-ahead leaked when its connection closed** (Vert.x 5.2.3, so also
+  in `1.0.0-RC.1` and `1.0.0-RC.2`; R4; owner decision, 2026-12-05; found while checking the docs'
+  idle-timeout advice; fixed in `1.0.0-RC.3` by the bump to Vert.x 5.2.4). Vert.x queues the
+  messages it reads for a paused response, and 5.2.3 dropped that queue unreleased when the
+  connection closed (`VertxConnection.handleClosed`). So when an idle timeout, the server or the
+  network closed the connection of a paused `S3ObjectStream`, the pooled buffers Vert.x had already
+  read for it leaked. `cancel()` leaked nothing: it resumes the response, so Vert.x drains the queue
+  and releases every buffer.
   - Reproducer (a stub test in a scratch copy, not committed): a stub serves a 64 MiB object, and
     the stream, handed out paused, is never resumed; the client has a 1 s idle timeout. The stream
     fails after about 1 s ("The object stream failed: Connection was closed"), and paranoid leak
@@ -1818,26 +1840,25 @@ part uploads. Design decisions (owner, 2026-11-22):
   - Upstream: the cause of Vert.x issue #6589 (https://github.com/eclipse-vertx/vert.x/issues/6589),
     fixed by PR #6597 (https://github.com/eclipse-vertx/vert.x/pull/6597), "A paused HTTP/1.x server
     request leaks pooled buffers when its connection closes", merged into the `5.2` branch on
-    2026-11-26, for 5.2.4. Its one change to the main code, eight lines in
+    2026-11-26 and released in 5.2.4 on 2026-12-09. Its one change to the main code, eight lines in
     `VertxConnection.handleClosed`, releases the queue, and `VertxConnection` serves clients and
-    servers alike. 5.2.4 isn't released yet (Maven Central, checked 2026-12-05).
-  - In the library: no workaround. The manual ("Streaming objects of any size") and the README
-    ("Timeouts") state it where they require an idle timeout, and AGENTS.md records it. No
-    committed test closes the connection of a paused object stream while body data is queued for
-    it: on 5.2.3, the leak check would fail it.
-  - Removal: the bump to 5.2.4 (`1.0.0-RC.3`) adds that test to the stub suites, under the leak
-    check. Once it passes, the bump removes the docs' notes, the AGENTS.md entry and this entry.
-
-### Fixed known issues
-- **Undeploy and `Vertx.close()` could leave multipart uploads on the server** (found 2026-12-04;
-  also in `1.0.0-RC.1`; R4; fixed in `1.0.0-RC.2`). The client's own close hook and its
-  `HttpClient` were registered on the same context (or on the `Vertx`), and Vert.x's `CloseFuture`
-  closes all of its hooks at once. So the aborts of the uploads in progress failed ("Client is
-  closed", attached as suppressed), and their multipart uploads stayed on the server. Measured in a
-  scratch copy, on all three threading models and on `Vertx.close()`: no abort reached the server,
-  while with an explicit `close()` every one did. Fixed by the client owning its `HttpClient`'s
-  lifecycle (owner decision, 2026-12-04): see "Known bug in `1.0.0-RC.1`: undeploy and
-  `Vertx.close()` didn't abort uploads" under "Release sequence after 1.0.0-RC.1".
+    servers alike.
+  - The fix, shown (2026-12-12, step 3 of the `1.0.0-RC.3` order of work):
+    `TransportStubTest.aPausedObjectStreamLeaksNothingWhenItsConnectionCloses` closes the
+    connection of a paused object stream while body data is queued for it, without relying on
+    timing, and checks at paranoid level that Netty reports no leak. With a maximum chunk size of
+    1 byte, each byte of a 20-byte body is a message of its own; the stream's queue takes 16, up to
+    its high-water mark, and Vert.x then pauses the connection, which queues the other 4. Vert.x
+    stops reading from a paused connection only once 8 messages are queued, so the client reads on,
+    past the body to the stub's close, and the connection closes with 4 messages queued. The client
+    runs on a `Vertx` of its own, closed before the check. Run alone three times on JDK 21: no leak
+    report on 5.2.4; on 5.2.3 (a scratch copy with only `vertx.version` changed), the test fails in
+    every run with one leaked buffer, the client's read buffer the 4 queued messages were sliced
+    from, last touched by Vert.x's handler. So a server closing the connection takes the same path,
+    as the code reading said. The stalled-server tests show the same for a paused server request
+    (see "The stalled-server stub, `1.0.0-RC.3`").
+  - Removed with the fix: the notes in the manual ("Streaming objects of any size") and the README
+    ("Timeouts"), and the AGENTS.md entry.
 
 ### Unreproduced build failure (2026-11-22, during step 4b)
 One `mvn test` run (an incremental build: a clean main-only compile, then edited test files)
