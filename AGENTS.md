@@ -484,7 +484,10 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   setter, to the next exception handler set (owner decision, 2026-12-05): Vert.x reports a closed
   connection even while the stream is paused, possibly before its consumer attaches, and a
   cancellation is delivered after `cancel()` returns, so a `collect`, `pipeTo` or `pipe` started
-  afterwards fails instead of waiting forever.
+  afterwards fails instead of waiting forever. The task `cancel()` schedules on the stream's
+  context always delivers the cancellation, never `cancel()` itself (owner decision, 2026-12-12):
+  every failure after the cancel is ignored, including the reset it causes, which Vert.x reports
+  inside `cancel()` on an event loop.
 - Range reads (owner decisions, 2026-12-04 and 2026-12-11): `getObjectStream` sets `statusCode`,
   `rangeStart`, `rangeEnd`, `objectSize` and `acceptRanges` from the response head, before the
   body; `headObject` sets only `acceptRanges`. The numbers are `-1`, and `acceptRanges` `null`,
@@ -687,6 +690,10 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   assert only what holds in every order: `collect`, `pipeTo` and `pipe().to` fail with an
   `S3ClientException`, on the caller's context. A test that asserts only what holds in every order
   is deterministic.
+- `TransportStubTest` cancels an object stream on an event loop, a worker and a virtual thread,
+  paused right after its head and from its data handler, on a client with one pooled connection:
+  its exception handler runs once, on the stream's context and after `cancel()` has returned,
+  counted after a second request on that connection.
 - Virtual-thread tests are tagged `@Tag("virtual-threads")`. The `java11` profile excludes them on
   JDK 11 to 20, which in CI means JDK 11 and 17.
 - Test code compiles with `--release 11`, same as main. Virtual-thread verticles are deployed
@@ -710,7 +717,7 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   - The `S3ClientObject*` suites (every backend) read each range form with all five properties,
     clamped ends, ranges past the end (`416`), a read without a range and `headObject`'s
     `acceptRanges`. They also cancel a range at its first chunk on a client with one pooled
-    connection, then read again on it.
+    connection, expect the cancellation after `cancel()` returns, then read again on it.
   - A suffix range on an empty object (`bytes=-1`) is an explicit expectation: Silo answers `206`
     with `Content-Range: bytes 0--1/0`, which the client rejects, and Ceph RGW `416`. External
     keeps Silo's, unverified until gate 7 runs the external profile.

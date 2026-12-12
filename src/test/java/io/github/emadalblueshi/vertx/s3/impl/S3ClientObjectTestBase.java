@@ -18,6 +18,7 @@ import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.AfterAll;
@@ -454,9 +455,9 @@ abstract class S3ClientObjectTestBase {
 
   /**
    * A range cancelled at its first chunk, on a client with one pooled connection: the stream fails
-   * with the cancellation, whose outcome is known, the cancel completes, and a second read on the
-   * same client succeeds, which it can only do once the cancelled read has released the connection.
-   * The test waits for both the failure and the cancel, in whichever order they come.
+   * with the cancellation, whose outcome is known, after {@code cancel()} has returned, the cancel
+   * completes, and a second read on the same client succeeds, which it can only do once the
+   * cancelled read has released the connection.
    */
   @Test
   void aCancelMidRangeReleasesItsConnection(VertxTestContext testContext) {
@@ -469,16 +470,24 @@ abstract class S3ClientObjectTestBase {
       .compose(etag -> single.getObjectStream(bucket, key, "bytes=1000-"))
       .compose(stream -> {
         Promise<Throwable> failed = Promise.promise();
-        Promise<Void> cancelled = Promise.promise();
         AtomicBoolean cancelling = new AtomicBoolean();
-        stream.exceptionHandler(failed::tryComplete).endHandler(v -> failed.tryFail("the cancelled range ended"));
+        AtomicReference<Future<Void>> cancelled = new AtomicReference<>();
+        stream.exceptionHandler(failure -> {
+          if (!cancelling.get()) {
+            failed.tryFail(failure);
+          } else if (cancelled.get() == null) {
+            failed.tryFail(new AssertionError("the cancellation was delivered inside cancel()"));
+          } else {
+            failed.tryComplete(failure);
+          }
+        }).endHandler(v -> failed.tryFail("the cancelled range ended"));
         stream.handler(chunk -> {
           if (!cancelling.getAndSet(true)) {
-            stream.cancel().onComplete(cancelled);
+            cancelled.set(stream.cancel());
           }
         });
         stream.resume();
-        return Future.all(failed.future(), cancelled.future()).map(both -> failed.future().result());
+        return failed.future().compose(failure -> cancelled.get().map(failure));
       })
       .compose(failure -> {
         testContext.verify(() -> {

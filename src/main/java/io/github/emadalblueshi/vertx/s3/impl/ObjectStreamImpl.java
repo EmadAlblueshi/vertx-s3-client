@@ -33,6 +33,11 @@ import io.vertx.core.streams.WriteStream;
  * next one set: Vert.x reports a closed connection even while the stream is paused, possibly
  * before its consumer has attached, and a {@code collect}, {@code pipeTo} or {@code pipe} started
  * afterwards would otherwise wait forever.
+ * <p>
+ * The cancellation failure is always delivered by the task {@link #cancel()} schedules on the
+ * stream's context, never from inside {@code cancel()}: every failure after the cancel is ignored,
+ * including the reset that the cancel causes, which Vert.x reports inside {@code cancel()} on an
+ * event loop.
  */
 final class ObjectStreamImpl implements S3ObjectStream {
 
@@ -181,12 +186,14 @@ final class ObjectStreamImpl implements S3ObjectStream {
   }
 
   private void handleFailure(Throwable error) {
-    boolean wasCancelled;
     synchronized (this) {
-      wasCancelled = cancelled;
+      if (cancelled) {
+        // The task cancel() scheduled delivers the cancellation. This may be the reset that the
+        // cancel causes, which Vert.x reports inside cancel() on an event loop.
+        return;
+      }
     }
-    fail(wasCancelled ? cancelledException()
-      : S3ClientException.outcomeKnown("The object stream failed: " + error.getMessage(), error));
+    fail(S3ClientException.outcomeKnown("The object stream failed: " + error.getMessage(), error));
   }
 
   private void fail(S3ClientException error) {

@@ -1872,8 +1872,9 @@ part uploads. Design decisions (owner, 2026-11-22):
       against the comment in `cancel()` and AGENTS.md ("a cancellation is delivered after
       `cancel()` returns"). On a worker or virtual-thread context it comes after `cancel()`
       returns. A scratch probe on a stub showed both, for a cancel in the data handler and for
-      one on the paused stream right after the head. The test waits for the failure and the
-      cancel, in either order.
+      one on the paused stream right after the head. The test waited for the failure and the
+      cancel in either order until the fix (see the known bug on `cancel()` below), and now
+      expects the one order.
 - **Failure messages that can't echo an external backend's configuration** (owner decision,
   2026-12-12): before the owner runs the External suites, no failure message in a suite that can
   run against an external backend, or in a helper such a suite uses, quotes a response body, a
@@ -1892,6 +1893,34 @@ part uploads. Design decisions (owner, 2026-11-22):
     both versions (a wrong status, a wrong error code, a wrong message, a secret found by
     `Leaks`) quote a whole XML error body, an exception's message and the text around the
     secret before this step, and only a status, an error code, a class or a position after it.
+- **Known bug in `1.0.0-RC.1` and `1.0.0-RC.2`: on an event loop, `cancel()` delivered the
+  cancellation from inside itself** (owner decision, 2026-12-12: a library bug, fixed at its
+  root in its own step, before the soak).
+  - What happened: `cancel()` schedules the cancellation on the stream's context, then cancels
+    the request. On an event loop, Vert.x reports the reset of a request inside
+    `request().cancel()`, and `ObjectStreamImpl.handleFailure` turned it into the cancellation
+    at once: the exception handler ran before `cancel()` returned, against the comment in
+    `cancel()` and AGENTS.md ("a cancellation is delivered after `cancel()` returns"). An
+    exception handler that used the Future `cancel()` returns didn't have it yet: the first
+    version of the range cancel test of step 7 hung on every backend that way. On a worker or
+    virtual-thread context, the reset comes in a later task, after `cancel()` returns. Found
+    while writing that test: a scratch probe of the client on a stub showed it on Vert.x 5.2.4,
+    for a stream paused right after its head and from its data handler, and one with plain
+    Vert.x showed the reset reported inside `request().cancel()` on an event loop, and after it
+    returns on a worker, on Vert.x 5.2.3 and 5.2.4 alike.
+  - Fixed in `1.0.0-RC.3`: `handleFailure` ignores every failure once the stream is cancelled,
+    so the task `cancel()` scheduled always delivers the cancellation, on the stream's context,
+    after `cancel()` returns, on every caller kind. No API change.
+  - Tests: `TransportStubTest` cancels a stream on an event loop, a worker and a virtual thread,
+    paused right after its head and from its data handler, on a client with one pooled
+    connection: the exception handler runs once, on the stream's context and after `cancel()`
+    has returned, counted after a second request on that connection, by which time every event
+    the cancel caused has been delivered. The `S3ClientObject*` range cancel test (every
+    backend) now expects the cancellation after `cancel()` returns, where it waited for either
+    order. Scratch control, with `handleFailure` as before, on JDK 21: the two event-loop stub
+    tests failed (the handler ran inside `cancel()`), the four worker and virtual-thread ones
+    passed, and the range cancel test failed at once, without hanging, on Silo, Silo-TLS, Ceph
+    and Ceph-TLS. With the fix, 10 runs of these 10 tests passed, with no leak report.
 - **Vert.x 5.2.4 for `1.0.0-RC.3`** (owner decisions, 2026-12-11 and 2026-12-12):
   - Exactly 5.2.4, for this release candidate: it must match the Vert.x version of another
     library that a consumer pins together with this one.
@@ -1948,8 +1977,9 @@ part uploads. Design decisions (owner, 2026-11-22):
      is an explicit expectation per backend: Silo answers `206` with a malformed
      `Content-Range: bytes 0--1/0` (an `S3ClientException`), Ceph RGW `416`. A presigned GET
      with each range form, with a `416`, and with overrides plus `Range`: the presigner signs
-     only `host`, so `Range` stays unsigned. Then, as a separate small step, failure messages
-     that quote no body, URL or exception text (see above).
+     only `host`, so `Range` stays unsigned. Then, as separate small steps, failure messages
+     that quote no body, URL or exception text, and the cancellation delivered after `cancel()`
+     returns on every caller kind (see above).
   8. The soak: ranged reads in every form check their metadata, a cancel mid-range joins the
      workload, and every `S3ClientException` it expects (a cancel, a read over the cap, an
      invalid key) reports `isOutcomeUnknown()` `false`. The thresholds don't change.

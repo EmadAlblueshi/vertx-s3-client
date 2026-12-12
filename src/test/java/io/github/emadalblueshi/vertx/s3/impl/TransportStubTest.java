@@ -13,7 +13,9 @@ import java.net.ServerSocket;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -23,6 +25,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -30,6 +33,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import io.github.emadalblueshi.vertx.s3.NettyLeakCheck;
 import io.github.emadalblueshi.vertx.s3.NettyLeaks;
@@ -43,9 +47,12 @@ import io.github.emadalblueshi.vertx.s3.S3ObjectMetadata;
 import io.github.emadalblueshi.vertx.s3.S3ObjectStream;
 import io.github.emadalblueshi.vertx.s3.S3PutObjectOptions;
 import io.github.emadalblueshi.vertx.s3.S3ServiceException;
+import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
 import io.vertx.core.MultiMap;
 import io.vertx.core.Promise;
+import io.vertx.core.ThreadingModel;
+import io.vertx.core.VerticleBase;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
@@ -1464,6 +1471,104 @@ class TransportStubTest {
       assertEquals(0, ends.get());
       testContext.completeNow();
     })));
+  }
+
+  /**
+   * {@code cancel()} never delivers the cancellation from inside itself, on any caller kind,
+   * whether the stream is cancelled paused, right after its head, or from its data handler: the
+   * exception handler runs once, on the stream's context, after {@code cancel()} has returned. On
+   * an event loop, Vert.x reports the reset that the cancel causes inside {@code cancel()}, and
+   * the stream ignores it. The client has one pooled connection, and the calls are counted after a
+   * second request on it: the cancelled connection is closed by then, so every event the cancel
+   * caused has been delivered.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void cancelDeliversTheCancellationAfterItReturnsOnAnEventLoop(boolean fromTheDataHandler,
+                                                                VertxTestContext testContext) {
+    cancelDeliversTheCancellationAfterItReturns(ThreadingModel.EVENT_LOOP, fromTheDataHandler, testContext);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void cancelDeliversTheCancellationAfterItReturnsOnAWorker(boolean fromTheDataHandler,
+                                                            VertxTestContext testContext) {
+    cancelDeliversTheCancellationAfterItReturns(ThreadingModel.WORKER, fromTheDataHandler, testContext);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @Tag("virtual-threads")
+  void cancelDeliversTheCancellationAfterItReturnsOnAVirtualThread(boolean fromTheDataHandler,
+                                                                   VertxTestContext testContext) {
+    cancelDeliversTheCancellationAfterItReturns(ThreadingModel.VIRTUAL_THREAD, fromTheDataHandler, testContext);
+  }
+
+  private void cancelDeliversTheCancellationAfterItReturns(ThreadingModel threadingModel, boolean fromTheDataHandler,
+                                                           VertxTestContext testContext) {
+    responder.set(c -> c.uri.endsWith("/never-ends")
+      ? new Stub(200, Buffer.buffer(new byte[64 * 1024])).chunked().withholdEnd()
+      : new Stub(200, LIST_BUCKETS));
+    S3ClientOptions options = options(http.actualPort(), false);
+    options.getPoolOptions().setHttp1MaxSize(1);
+    AtomicBoolean inCancel = new AtomicBoolean();
+    List<String> calls = new CopyOnWriteArrayList<>();
+    List<Throwable> failures = new CopyOnWriteArrayList<>();
+    AtomicInteger ends = new AtomicInteger();
+    Promise<Void> done = Promise.promise();
+    vertx.deployVerticle(new VerticleBase() {
+      @Override
+      public Future<?> start() throws Exception {
+        S3Client client = S3Client.create(vertx, options);
+        client.getObjectStream("bucket", "never-ends")
+          .compose(stream -> {
+            Promise<Void> delivered = Promise.promise();
+            Promise<Void> cancelled = Promise.promise();
+            stream.endHandler(v -> ends.incrementAndGet());
+            stream.exceptionHandler(failure -> {
+              calls.add((inCancel.get() ? "inside cancel()" : "after cancel() returned")
+                + (Vertx.currentContext() == context ? "" : ", on another context"));
+              failures.add(failure);
+              delivered.tryComplete();
+            });
+            Runnable cancel = () -> {
+              inCancel.set(true);
+              try {
+                stream.cancel().onComplete(cancelled);
+              } finally {
+                inCancel.set(false);
+              }
+            };
+            if (fromTheDataHandler) {
+              AtomicBoolean cancelling = new AtomicBoolean();
+              stream.handler(chunk -> {
+                if (!cancelling.getAndSet(true)) {
+                  cancel.run();
+                }
+              });
+              stream.resume();
+            } else {
+              cancel.run(); // paused, as handed out
+            }
+            return Future.all(delivered.future(), cancelled.future());
+          })
+          // on the only pooled connection, so once the cancelled one is closed
+          .compose(both -> client.listBuckets())
+          .eventually(client::close)
+          .<Void>mapEmpty()
+          .onComplete(done);
+        return super.start();
+      }
+    }, new DeploymentOptions().setThreadingModel(threadingModel))
+      .compose(id -> done.future().eventually(() -> vertx.undeploy(id)))
+      .onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+        assertEquals(List.of("after cancel() returned"), calls, "the exception handler's calls");
+        S3ClientException cancellation = assertInstanceOf(S3ClientException.class, failures.get(0));
+        assertEquals("The object stream was cancelled", cancellation.getMessage());
+        assertFalse(cancellation.isOutcomeUnknown(), "a read");
+        assertEquals(0, ends.get(), "end events");
+        testContext.completeNow();
+      })));
   }
 
   /**
