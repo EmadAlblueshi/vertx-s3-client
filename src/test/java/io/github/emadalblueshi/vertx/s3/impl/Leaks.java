@@ -15,8 +15,8 @@ import io.github.emadalblueshi.vertx.s3.S3ServiceException;
 
 /**
  * Checks that a text a log could show (what was logged, an exception) contains no secret. A failure
- * message never shows the secret it found: secrets are masked and long token-like runs are cut out
- * of the context, since against a real account the secrets are real.
+ * message names the text and where in it, never what was found or the text around it: against a
+ * real account the secrets are real, and the text may echo the backend's configuration.
  */
 final class Leaks {
 
@@ -79,8 +79,7 @@ final class Leaks {
         String fragment = secret.substring(start, start + length);
         int at = text.indexOf(fragment);
         if (at >= 0) {
-          fail(what + " contains a secret" + (length < secret.length() ? " (a fragment of one)" : "") + " at " + at
-            + ": " + context(text, at, secrets));
+          fail(what + " contains a secret" + (length < secret.length() ? " (a fragment of one)" : "") + " at " + at);
         }
       }
     }
@@ -88,19 +87,8 @@ final class Leaks {
     for (String marker : markers) {
       int at = lowerCase.indexOf(marker.toLowerCase(Locale.ROOT));
       if (at >= 0) {
-        fail(what + " contains '" + marker + "' at " + at + ": " + context(text, at, secrets));
+        fail(what + " contains '" + marker + "' at " + at);
       }
     }
-  }
-
-  /** The text around {@code at}, with every secret masked and long token-like runs cut out. */
-  private static String context(String text, int at, Collection<String> secrets) {
-    String around = text.substring(Math.max(0, at - 80), Math.min(text.length(), at + 80));
-    for (String secret : secrets) {
-      if (secret != null && !secret.isEmpty()) {
-        around = around.replace(secret, "<secret>");
-      }
-    }
-    return around.replaceAll("[A-Za-z0-9+/=_-]{12,}", "<cut>").replace('\n', ' ');
   }
 }

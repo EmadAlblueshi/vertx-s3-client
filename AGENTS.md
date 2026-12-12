@@ -644,7 +644,15 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   Integration tests are backend-agnostic: `S3TestBackend` supplies the endpoint, region,
   credentials and TLS. Besides Silo and Ceph (HTTP and HTTPS each) there is one opt-in, generic
   `ExternalBackend`, configured only by the `S3_*` environment variables (no provider names in
-  variables, classes or tests). Backend credentials are never committed.
+  variables, classes or tests). Backend credentials are never committed. No failure message in a
+  suite that can run against it, or in a helper such a suite uses, quotes a body, a URL or an
+  exception's text, any of which may echo the backend's configuration: it gives a response's
+  status and S3 error code, or a failure's class, through the test-only `StatusAndCode` (owner
+  decision, 2026-12-12). The External suites (`S3Client*ExternalTest`) run only on the owner's
+  machine, and their console output and surefire reports are never committed, uploaded or
+  attached anywhere: a test that fails with an unexpected exception reports its text and stack
+  trace there, left as they are to diagnose the failure. Only summary lines are shared: counts,
+  test names, status and error code (owner decision, 2026-12-12).
 - Suites run against several backends without duplication: an abstract `*TestBase` holds the
   tests; one subclass per backend (`*SiloTest`, `*SiloTlsTest`, `*CephTest`, `*CephTlsTest`,
   `*ExternalTest`) supplies it. Backend differences are explicit expectations in the subclasses,
@@ -768,8 +776,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   rejected `206` and transport failures. The `S3ClientLogRedaction*` suites (every backend)
   capture everything logged while the client runs the main operations and presigning and meets S3
   failures; `Leaks` checks that neither the log nor any exception contains a secret, a
-  16-character fragment of one or a presigned URL's signature. Failure messages mask what they
-  found.
+  16-character fragment of one or a presigned URL's signature. Its failure messages name the text
+  and where in it, never what was found or the text around it.
 - **Netty leak detection** (release gate 4, 2026-11-25): every test run tracks every buffer
   (surefire sets `io.netty.leakDetection.level=paranoid`). Every test class that runs Vert.x
   registers `@ExtendWith(NettyLeakCheck.class)` before `VertxExtension` (`PackagePolicyTest`

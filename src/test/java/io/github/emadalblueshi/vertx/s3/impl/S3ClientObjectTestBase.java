@@ -41,6 +41,7 @@ import io.github.emadalblueshi.vertx.s3.S3ObjectStream;
 import io.github.emadalblueshi.vertx.s3.S3PutObjectOptions;
 import io.github.emadalblueshi.vertx.s3.S3ServiceException;
 import io.github.emadalblueshi.vertx.s3.backend.S3TestBackend;
+import io.github.emadalblueshi.vertx.s3.backend.StatusAndCode;
 import io.github.emadalblueshi.vertx.s3.backend.TestResources;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -187,7 +188,7 @@ abstract class S3ClientObjectTestBase {
     if (rejectsDotSegmentKeys()) {
       roundTrip.onComplete(testContext.failing(e -> testContext.verify(() -> {
         S3ServiceException service = assertInstanceOf(S3ServiceException.class, e);
-        assertEquals(400, service.getStatusCode(), service.getMessage());
+        assertEquals(400, service.getStatusCode(), () -> StatusAndCode.of(service));
         assertTrue(service.getErrorCode().startsWith("XMinioInvalid"), service.getErrorCode());
         testContext.completeNow();
       })));
@@ -247,7 +248,7 @@ abstract class S3ClientObjectTestBase {
       .eventually(small::close)
       .onComplete(testContext.failing(e -> testContext.verify(() -> {
         assertInstanceOf(S3ClientException.class, e);
-        assertTrue(e.getMessage().contains("(2048 bytes): use getObjectStream"), e.getMessage());
+        assertTrue(e.getMessage().contains("(2048 bytes): use getObjectStream"), () -> StatusAndCode.of(e));
         testContext.completeNow();
       })));
   }
@@ -444,8 +445,8 @@ abstract class S3ClientObjectTestBase {
         } else {
           S3ClientException rejected = assertInstanceOf(S3ClientException.class, e);
           assertFalse(rejected.isOutcomeUnknown(), "a read");
-          assertEquals("Invalid 206 response to the range \"bytes=-1\": Content-Range \"bytes 0--1/0\" is not "
-            + "bytes first-last/size or bytes first-last/*", rejected.getMessage());
+          assertMessage("Invalid 206 response to the range \"bytes=-1\": Content-Range \"bytes 0--1/0\" is not "
+            + "bytes first-last/size or bytes first-last/*", rejected);
         }
         testContext.completeNow();
       })));
@@ -482,7 +483,7 @@ abstract class S3ClientObjectTestBase {
       .compose(failure -> {
         testContext.verify(() -> {
           S3ClientException cancellation = assertInstanceOf(S3ClientException.class, failure);
-          assertEquals("The object stream was cancelled", cancellation.getMessage());
+          assertMessage("The object stream was cancelled", cancellation);
           assertFalse(cancellation.isOutcomeUnknown(), "a read");
         });
         return single.getObjectStream(bucket, key, "bytes=0-99");
@@ -751,6 +752,15 @@ abstract class S3ClientObjectTestBase {
     assertEquals(objectSize, metadata.getObjectSize(), "objectSize");
     assertEquals(statusCode == 206 ? rangeEnd - rangeStart + 1 : objectSize, metadata.getContentLength(), "contentLength");
     assertEquals("bytes", metadata.getAcceptRanges(), "acceptRanges");
+  }
+
+  /**
+   * Asserts {@code failure}'s message without quoting it, since it may echo the backend's
+   * configuration: a mismatch names only the failure's status and S3 error code, or its class.
+   */
+  private static void assertMessage(String expected, Throwable failure) {
+    assertTrue(expected.equals(failure.getMessage()),
+      () -> "expected the message \"" + expected + "\", got another one: " + StatusAndCode.of(failure));
   }
 
   private static Buffer concat(List<Buffer> chunks) {

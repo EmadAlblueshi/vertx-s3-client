@@ -17,8 +17,6 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.AfterAll;
@@ -39,6 +37,7 @@ import io.github.emadalblueshi.vertx.s3.S3PutObjectOptions;
 import io.github.emadalblueshi.vertx.s3.S3ServiceException;
 import io.github.emadalblueshi.vertx.s3.S3UploadedPart;
 import io.github.emadalblueshi.vertx.s3.backend.S3TestBackend;
+import io.github.emadalblueshi.vertx.s3.backend.StatusAndCode;
 import io.github.emadalblueshi.vertx.s3.backend.TestResources;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
@@ -70,7 +69,6 @@ import io.vertx.junit5.VertxTestContext;
 abstract class S3ClientMultipartTestBase {
 
   private static final int MIN_PART = 5 * 1024 * 1024;
-  private static final Pattern ERROR_CODE = Pattern.compile("<Code>([^<]*)</Code>");
 
   protected Vertx vertx;
   protected S3TestBackend backend;
@@ -268,7 +266,7 @@ abstract class S3ClientMultipartTestBase {
           if (abortOfFinishedUploadFails()) {
             assertNoSuchUpload(secondAbort.cause());
           } else {
-            assertTrue(secondAbort.succeeded(), String.valueOf(secondAbort.cause()));
+            assertTrue(secondAbort.succeeded(), () -> StatusAndCode.of(secondAbort.cause()));
           }
           return Future.<Void>succeededFuture();
         }))
@@ -286,7 +284,7 @@ abstract class S3ClientMultipartTestBase {
             List.of(new S3CompletedPart(1, "\"00000000000000000000000000000000\"")))
           .transform(ar -> {
             S3ServiceException e = assertInstanceOf(S3ServiceException.class, ar.cause());
-            assertEquals(400, e.getStatusCode(), e.getMessage());
+            assertEquals(400, e.getStatusCode(), () -> StatusAndCode.of(e));
             assertEquals("InvalidPart", e.getErrorCode());
             return client.listParts(bucket, key, uploadId);
           })
@@ -339,7 +337,7 @@ abstract class S3ClientMultipartTestBase {
         .transform(ar -> client.abortMultipartUpload(bucket, key, uploadId).transform(v -> Future.succeededFuture(ar))))
       .onComplete(testContext.succeeding(ar -> testContext.verify(() -> {
         S3ServiceException e = assertInstanceOf(S3ServiceException.class, ar.cause());
-        assertEquals(400, e.getStatusCode(), e.getMessage());
+        assertEquals(400, e.getStatusCode(), () -> StatusAndCode.of(e));
         assertEquals("EntityTooSmall", e.getErrorCode());
         testContext.completeNow();
       })));
@@ -361,7 +359,7 @@ abstract class S3ClientMultipartTestBase {
             return send(HttpMethod.PUT, request.getUrl(), part, request.getHeaders());
           })
           .compose(accepted -> {
-            assertEquals(200, accepted.status, accepted.body.toString());
+            assertEquals(200, accepted.status, () -> StatusAndCode.of(accepted.status, accepted.body));
             return client.completeMultipartUpload(bucket, key, uploadId,
               List.of(new S3CompletedPart(1, accepted.headers.get("ETag"))));
           });
@@ -401,9 +399,9 @@ abstract class S3ClientMultipartTestBase {
             return send(HttpMethod.PUT, first.getUrl(), part1, first.getHeaders());
           })
           .compose(accepted1 -> {
-            assertEquals(200, accepted1.status, accepted1.body.toString());
+            assertEquals(200, accepted1.status, () -> StatusAndCode.of(accepted1.status, accepted1.body));
             return send(HttpMethod.PUT, last.getUrl(), part2, last.getHeaders()).compose(accepted2 -> {
-              assertEquals(200, accepted2.status, accepted2.body.toString());
+              assertEquals(200, accepted2.status, () -> StatusAndCode.of(accepted2.status, accepted2.body));
               return client.completeMultipartUpload(bucket, key, uploadId, List.of(
                 new S3CompletedPart(1, accepted1.headers.get("ETag")), new S3CompletedPart(2, accepted2.headers.get("ETag"))));
             });
@@ -484,9 +482,10 @@ abstract class S3ClientMultipartTestBase {
       .compose(limited -> {
         if (pagesUploadListings()) {
           assertInstanceOf(S3ClientException.class, limited.cause());
-          assertTrue(limited.cause().getMessage().startsWith("More than 2 multipart uploads are open"), limited.cause().getMessage());
+          assertTrue(limited.cause().getMessage().startsWith("More than 2 multipart uploads are open"),
+            () -> StatusAndCode.of(limited.cause()));
         } else {
-          assertTrue(limited.succeeded(), String.valueOf(limited.cause()));
+          assertTrue(limited.succeeded(), () -> StatusAndCode.of(limited.cause()));
         }
         return Future.join(created.stream().map(s -> client.abortMultipartUpload(bucket, s.substring(0, s.indexOf(' ')),
           s.substring(s.indexOf(' ') + 1))).collect(Collectors.toList()));
@@ -500,7 +499,7 @@ abstract class S3ClientMultipartTestBase {
   private Future<String> uploadPart(String key, String uploadId, int partNumber, Buffer body) {
     String url = presigner.presignUploadPart(bucket, key, uploadId, partNumber, 10, TimeUnit.MINUTES);
     return send(HttpMethod.PUT, url, body, Map.of()).map(response -> {
-      assertEquals(200, response.status, response.body.toString());
+      assertEquals(200, response.status, () -> StatusAndCode.of(response.status, response.body));
       String etag = response.headers.get("ETag");
       assertNotNull(etag, "the part's ETag");
       return etag;
@@ -546,15 +545,14 @@ abstract class S3ClientMultipartTestBase {
 
   private static void assertGone(Throwable failure, String code) {
     S3ServiceException e = assertInstanceOf(S3ServiceException.class, failure);
-    assertEquals(404, e.getStatusCode(), e.getMessage());
+    assertEquals(404, e.getStatusCode(), () -> StatusAndCode.of(e));
     assertEquals(code, e.getErrorCode());
   }
 
+  /** Never quotes the body: see {@link StatusAndCode}. */
   private static void expectError(Response response, int status, String code) {
-    assertEquals(status, response.status, response.body.toString());
-    Matcher matcher = ERROR_CODE.matcher(response.body.toString());
-    assertTrue(matcher.find(), response.body.toString());
-    assertEquals(code, matcher.group(1), response.body.toString());
+    assertEquals(status, response.status, () -> StatusAndCode.of(response.status, response.body));
+    assertEquals(code, StatusAndCode.errorCode(response.body), "the S3 error code");
   }
 
   private static Buffer random(int size, long seed) {

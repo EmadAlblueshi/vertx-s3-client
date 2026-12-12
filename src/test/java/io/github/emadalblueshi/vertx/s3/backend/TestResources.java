@@ -63,7 +63,8 @@ public final class TestResources {
 
   /**
    * Deletes every registered object, then every registered bucket. Objects that are already gone
-   * or were never created are fine. Fails, naming them, only if registered buckets remain.
+   * or were never created are fine. Fails only if registered buckets remain, naming each with what
+   * its deletion met: a status and S3 error code, or a failure's class ({@link StatusAndCode}).
    */
   public Future<Void> cleanUp(S3Client client) {
     List<Future<?>> objects = new ArrayList<>();
@@ -75,7 +76,7 @@ public final class TestResources {
         deletions.add(client.deleteBucket(bucket).recover(e -> {
           if (!(e instanceof S3ServiceException && ((S3ServiceException) e).getStatusCode() == 404)) {
             synchronized (left) {
-              left.add(bucket + " (" + e.getMessage() + ")");
+              left.add(bucket + " (" + StatusAndCode.of(e) + ")");
             }
           }
           return Future.succeededFuture();

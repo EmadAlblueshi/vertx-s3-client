@@ -1874,6 +1874,24 @@ part uploads. Design decisions (owner, 2026-11-22):
       returns. A scratch probe on a stub showed both, for a cancel in the data handler and for
       one on the paused stream right after the head. The test waits for the failure and the
       cancel, in either order.
+- **Failure messages that can't echo an external backend's configuration** (owner decision,
+  2026-12-12): before the owner runs the External suites, no failure message in a suite that can
+  run against an external backend, or in a helper such a suite uses, quotes a response body, a
+  URL or an exception's text. Any of them may echo the backend's configuration: on AWS, a
+  `SignatureDoesNotMatch` body carries the access key id and the canonical request, host
+  included, and a transport failure's message names the host. A message gives a response's
+  status and S3 error code, or a failure's class and its cause's, through the test-only
+  `StatusAndCode`; `Leaks` names where it found a secret, not the text around it. Suites that
+  meet only local stubs, Silo or fixed test values keep their messages.
+  - Done on 2026-12-12 (after step 7 below): `expectStatus` and `expectError` in the
+    `S3ClientPresign*` and `S3ClientMultipart*` suites, `assertGone` in the multipart suites,
+    `TestResources.cleanUp`, `Leaks`, and the assertions of the `S3ClientBucket*`,
+    `S3ClientObject*` and `S3ClientMultipart*` suites that quoted an exception's text, a body or
+    a message they compared. Surefire's XML reports hold system properties, not environment
+    variables, so the `S3_*` variables don't reach them. In a scratch copy, failures forced in
+    both versions (a wrong status, a wrong error code, a wrong message, a secret found by
+    `Leaks`) quote a whole XML error body, an exception's message and the text around the
+    secret before this step, and only a status, an error code, a class or a position after it.
 - **Vert.x 5.2.4 for `1.0.0-RC.3`** (owner decisions, 2026-12-11 and 2026-12-12):
   - Exactly 5.2.4, for this release candidate: it must match the Vert.x version of another
     library that a consumer pins together with this one.
@@ -1930,7 +1948,8 @@ part uploads. Design decisions (owner, 2026-11-22):
      is an explicit expectation per backend: Silo answers `206` with a malformed
      `Content-Range: bytes 0--1/0` (an `S3ClientException`), Ceph RGW `416`. A presigned GET
      with each range form, with a `416`, and with overrides plus `Range`: the presigner signs
-     only `host`, so `Range` stays unsigned.
+     only `host`, so `Range` stays unsigned. Then, as a separate small step, failure messages
+     that quote no body, URL or exception text (see above).
   8. The soak: ranged reads in every form check their metadata, a cancel mid-range joins the
      workload, and every `S3ClientException` it expects (a cancel, a read over the cap, an
      invalid key) reports `isOutcomeUnknown()` `false`. The thresholds don't change.

@@ -22,6 +22,7 @@ import io.github.emadalblueshi.vertx.s3.S3Client;
 import io.github.emadalblueshi.vertx.s3.S3Credentials;
 import io.github.emadalblueshi.vertx.s3.S3ServiceException;
 import io.github.emadalblueshi.vertx.s3.backend.S3TestBackend;
+import io.github.emadalblueshi.vertx.s3.backend.StatusAndCode;
 import io.github.emadalblueshi.vertx.s3.backend.TestResources;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
@@ -93,7 +94,7 @@ abstract class S3ClientBucketTestBase {
       .compose(v -> client.headBucket(bucket))
       .onComplete(testContext.failing(e -> testContext.verify(() -> {
         S3ServiceException service = assertInstanceOf(S3ServiceException.class, e);
-        assertEquals(404, service.getStatusCode(), service.getMessage());
+        assertEquals(404, service.getStatusCode(), () -> StatusAndCode.of(service));
         assertNull(service.getErrorCode(), "HEAD responses have no error document");
         testContext.completeNow();
       })));

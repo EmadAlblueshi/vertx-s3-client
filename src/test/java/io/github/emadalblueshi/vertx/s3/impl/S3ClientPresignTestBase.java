@@ -39,6 +39,7 @@ import io.github.emadalblueshi.vertx.s3.S3Presigner;
 import io.github.emadalblueshi.vertx.s3.S3PutObjectOptions;
 import io.github.emadalblueshi.vertx.s3.S3ServiceException;
 import io.github.emadalblueshi.vertx.s3.backend.S3TestBackend;
+import io.github.emadalblueshi.vertx.s3.backend.StatusAndCode;
 import io.github.emadalblueshi.vertx.s3.backend.TestResources;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
@@ -71,8 +72,6 @@ abstract class S3ClientPresignTestBase {
 
   /** An endpoint that is never contacted: it stands for an in-cluster address next to a public endpoint. */
   private static final String INTERNAL_ENDPOINT = "https://s3.internal.invalid";
-
-  private static final Pattern ERROR_CODE = Pattern.compile("<Code>([^<]*)</Code>");
 
   private static final Pattern SIGNED_HEADERS = Pattern.compile("[?&]X-Amz-SignedHeaders=([^&]*)");
 
@@ -716,15 +715,14 @@ abstract class S3ClientPresignTestBase {
     }
   }
 
+  /** Never quotes the body: see {@link StatusAndCode}. */
   private static void expectStatus(Response response, int status) {
-    assertEquals(status, response.status, response.body.toString());
+    assertEquals(status, response.status, () -> StatusAndCode.of(response.status, response.body));
   }
 
   private static void expectError(Response response, int status, String code) {
     expectStatus(response, status);
-    Matcher matcher = ERROR_CODE.matcher(response.body.toString());
-    assertTrue(matcher.find(), response.body.toString());
-    assertEquals(code, matcher.group(1), response.body.toString());
+    assertEquals(code, errorCode(response), "the S3 error code");
   }
 
   /** The headers {@code url} signs, from its {@code X-Amz-SignedHeaders}; never quotes the URL. */
@@ -736,8 +734,7 @@ abstract class S3ClientPresignTestBase {
 
   /** The S3 error code in {@code response}'s body, or {@code null}; never quotes the body. */
   private static String errorCode(Response response) {
-    Matcher matcher = ERROR_CODE.matcher(response.body.toString());
-    return matcher.find() ? matcher.group(1) : null;
+    return StatusAndCode.errorCode(response.body);
   }
 
   private static String replaceOnce(String url, String target, String replacement) {
