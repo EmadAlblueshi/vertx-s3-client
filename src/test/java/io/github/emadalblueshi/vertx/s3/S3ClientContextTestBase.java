@@ -236,6 +236,96 @@ abstract class S3ClientContextTestBase {
   }
 
   @Test
+  void objectStreamMetadataIsSetOnCallerContext(VertxTestContext testContext) {
+    caller.assertCompletesOnCallerContext(ctx -> client.getObjectStream(objectBucket, "stream-object"))
+      .compose(stream -> {
+        testContext.verify(() -> {
+          S3ObjectMetadata metadata = stream.metadata();
+          assertEquals(200, metadata.getStatusCode());
+          assertEquals(-1, metadata.getRangeStart());
+          assertEquals(-1, metadata.getRangeEnd());
+          assertEquals(streamContent.length, metadata.getObjectSize());
+          assertEquals(streamContent.length, metadata.getContentLength());
+          assertEquals("bytes", metadata.getAcceptRanges());
+        });
+        return caller.assertCompletesOnCallerContext(ctx -> stream.cancel());
+      })
+      .onComplete(testContext.succeedingThenComplete());
+  }
+
+  @Test
+  void rangedObjectStreamMetadataIsSetOnCallerContext(VertxTestContext testContext) {
+    caller.assertCompletesOnCallerContext(ctx -> client.getObjectStream(objectBucket, "stream-object", "Bytes=-1000"))
+      .compose(stream -> {
+        testContext.verify(() -> {
+          S3ObjectMetadata metadata = stream.metadata();
+          assertEquals(206, metadata.getStatusCode());
+          assertEquals(streamContent.length - 1000, metadata.getRangeStart());
+          assertEquals(streamContent.length - 1, metadata.getRangeEnd());
+          assertEquals(streamContent.length, metadata.getObjectSize());
+          assertEquals(1000, metadata.getContentLength());
+          assertEquals("bytes", metadata.getAcceptRanges());
+        });
+        return caller.assertBoundToCallerContext(ctx -> stream.collect(BUFFERS));
+      })
+      .onComplete(testContext.succeeding(range -> testContext.verify(() -> {
+        assertArrayEquals(java.util.Arrays.copyOfRange(streamContent, streamContent.length - 1000, streamContent.length),
+          range.getBytes());
+        testContext.completeNow();
+      })));
+  }
+
+  @Test
+  void headObjectMetadataIsSetOnCallerContext(VertxTestContext testContext) {
+    caller.assertCompletesOnCallerContext(ctx -> client.headObject(objectBucket, "stream-object"))
+      .onComplete(testContext.succeeding(metadata -> testContext.verify(() -> {
+        assertEquals(streamContent.length, metadata.getContentLength());
+        assertEquals("bytes", metadata.getAcceptRanges());
+        assertEquals(-1, metadata.getStatusCode());
+        assertEquals(-1, metadata.getObjectSize());
+        testContext.completeNow();
+      })));
+  }
+
+  @Test
+  void aRejected206FailsTheStreamOnCallerContext(VertxTestContext testContext) {
+    withMalformed206(stub -> caller.assertCompletesOnCallerContext(ctx -> stub.getObjectStream("bucket", "key", "bytes=-1")))
+      .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
+        assertEquals("Invalid 206 response to the range \"bytes=-1\": Content-Range \"bytes 0--1/0\" is not "
+          + "bytes first-last/size or bytes first-last/*", e.getMessage());
+        testContext.completeNow();
+      })));
+  }
+
+  @Test
+  void aRejected206FailsGetObjectOnCallerContext(VertxTestContext testContext) {
+    withMalformed206(stub -> caller.assertCompletesOnCallerContext(ctx -> stub.getObject("bucket", "key")))
+      .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
+        assertEquals("Invalid 206 response: the request has no range", e.getMessage());
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * Runs {@code read} with the client of a stub server that answers every request with a 206 whose
+   * Content-Range is malformed: Silo's answer to a suffix range on an empty object.
+   */
+  private <T> Future<T> withMalformed206(Function<S3Client, Future<T>> read) {
+    return vertx.createHttpServer()
+      .requestHandler(request -> request.response().setStatusCode(206).putHeader("Content-Range", "bytes 0--1/0").end())
+      .listen(0, "localhost")
+      .compose(server -> {
+        S3Client stub = S3Client.create(vertx, new S3ClientOptions()
+          .setEndpoint("http://localhost:" + server.actualPort())
+          .setRegion("test-west-1")
+          .setCredentials(new S3Credentials("AKIDEXAMPLE", "secret")));
+        return read.apply(stub).eventually(() -> stub.close().eventually(server::close));
+      });
+  }
+
+  @Test
   void emptyObjectStreamEndsOnCallerContext(VertxTestContext testContext) {
     caller.assertReadStreamOnCallerContext(ctx -> client.getObjectStream(objectBucket, "empty-object"))
       .onComplete(testContext.succeeding(chunks -> testContext.verify(() -> {

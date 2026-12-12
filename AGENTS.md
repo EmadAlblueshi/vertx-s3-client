@@ -485,6 +485,18 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   connection even while the stream is paused, possibly before its consumer attaches, and a
   cancellation is delivered after `cancel()` returns, so a `collect`, `pipeTo` or `pipe` started
   afterwards fails instead of waiting forever.
+- Range reads (owner decisions, 2026-12-04 and 2026-12-11): `getObjectStream` sets `statusCode`,
+  `rangeStart`, `rangeEnd`, `objectSize` and `acceptRanges` from the response head, before the
+  body; `headObject` sets only `acceptRanges`. The numbers are `-1`, and `acceptRanges` `null`,
+  where unknown or not set; `contentLength` stays the length of the body. Every `206` is checked in
+  the task that delivers its head (`ObjectRequests.partialContentProblem`, through the transport's
+  check): one `Content-Range`, `bytes a-b/size` with `a ≤ b < size`, or `bytes a-b/*`; a
+  `Content-Length` of `b - a + 1`; and the range S3 returns for the request, clamped to the object
+  (with `/*`, what the request alone fixes). A `206` to a read without a range (`getObject`, or
+  `getObjectStream` without one) is rejected too. A rejected `206` fails the read with an
+  `S3ClientException` whose outcome is known, and the request is cancelled as for a body over its
+  limit. A `200` to a range is passed on as the whole object; a `416` stays an `S3ServiceException`
+  (`InvalidRange`).
 - CopyObject (owner decisions, 2026-12-04): one request, no UploadPartCopy, within a bucket or
   between buckets of the same account and region. `x-amz-copy-source` is `/bucket/key`, the key
   encoded as in a request path, and signed. Checked before any request, with an
@@ -500,8 +512,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   `+` is a space) only when the response says `<EncodingType>url</EncodingType>`. There is no
   paging helper: the caller pages with the continuation token.
 - Object keys are validated before any I/O (`impl.ObjectRequests`): 1 to 1024 bytes of valid
-  UTF-8. So are ranges (a single `bytes=` range), content types and user metadata (token names,
-  case-insensitive; printable US-ASCII values).
+  UTF-8. So are ranges (a single `bytes=` range, its unit case-insensitive and sent in lowercase),
+  content types and user metadata (token names, case-insensitive; printable US-ASCII values).
 - Bucket names are validated before any I/O (`impl.BucketNames`): the general S3 rules, plus no
   dotted names with virtual-hosted-style access over HTTPS. An invalid name is a failed Future
   with an `S3ClientException`.
@@ -598,10 +610,12 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   `SignatureProvided`, `CanonicalRequest`, `CanonicalRequestBytes`, any case) out of the details,
   and `impl.Redaction` replaces those values with `[REDACTED]` wherever an error response echoes
   them: the message (a non-XML excerpt is redacted before it is cut), code, resource, request ids
-  and details (a detail named after a secret is dropped). The transport builds the redaction per
-  response, from the credentials and the request's `Authorization` header. Option validation never
-  quotes an endpoint's user info, query or fragment. Vert.x, Netty and JDK exceptions attached as
-  causes are kept as they are: they describe transport failures.
+  and details (a detail named after a secret is dropped). A rejected `206`'s message quotes its
+  `Content-Range`, redacted the same way, then with anything but printable US-ASCII replaced by
+  `?`. The transport builds the redaction per response, from the credentials and the request's
+  `Authorization` header. Option validation never quotes an endpoint's user info, query or
+  fragment. Vert.x, Netty and JDK exceptions attached as causes are kept as they are: they
+  describe transport failures.
 - Options `toJson()`/`toString()` never expose secrets: the secret key and session token are
   omitted or masked. `S3ClientOptions.toJson()` also strips what Vert.x writes in clear inside the
   nested `HttpClientOptions` JSON: the `password`/`aliasPassword` entries (key and trust stores,
@@ -679,6 +693,12 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   exact and inexact multiples; a stream that fails mid-upload leaves no open upload and no object.
 - Streaming tests cover backpressure (slow consumer), empty stream, exact part-size multiples,
   failures, and abort.
+- Range reads: `ObjectRequestsTest` covers the `Content-Range` parser and every check of a `206`,
+  each rejection with its reason. `TransportStubTest` covers every range form, clamped ends, `/*`,
+  a `200` passed on, a `416`, and rejected `206`s: released with a pool of one connection, or
+  closed while still arriving, with nothing logged. The context suites check the metadata against
+  Silo, with a mixed-case unit that Silo would answer with the whole object unless it is sent in
+  lowercase, and a rejected `206`, on every caller kind.
 - Streamed-upload memory (`StreamingUploadMemoryTest`, owner decision, 2026-12-02) is tested
   against a plain-HTTP stub on its own `Vertx` that checks every body against its signed hash:
   - The uploading event loop allocates less than one byte per byte streamed: 24 MiB in 64 KiB
@@ -733,11 +753,12 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   (`VertxLogCapture.everything()`) sees Netty's hex dump with the `Authorization` value and the
   token, so "nothing logged" can't pass vacuously. It also covers the warning, AWS's real
   `SignatureDoesNotMatch` (built from the actual request) and `ExpiredToken` documents, echoes in
-  every field, a proxy page cut mid-header, HEAD, the CompleteMultipartUpload 200 error and
-  transport failures. The `S3ClientLogRedaction*` suites (every backend) capture everything logged
-  while the client runs the main operations and presigning and meets S3 failures; `Leaks` checks
-  that neither the log nor any exception contains a secret, a 16-character fragment of one or a
-  presigned URL's signature. Failure messages mask what they found.
+  every field, a proxy page cut mid-header, HEAD, the CompleteMultipartUpload 200 error, a
+  rejected `206` and transport failures. The `S3ClientLogRedaction*` suites (every backend)
+  capture everything logged while the client runs the main operations and presigning and meets S3
+  failures; `Leaks` checks that neither the log nor any exception contains a secret, a
+  16-character fragment of one or a presigned URL's signature. Failure messages mask what they
+  found.
 - **Netty leak detection** (release gate 4, 2026-11-25): every test run tracks every buffer
   (surefire sets `io.netty.leakDetection.level=paranoid`). Every test class that runs Vert.x
   registers `@ExtendWith(NettyLeakCheck.class)` before `VertxExtension` (`PackagePolicyTest`

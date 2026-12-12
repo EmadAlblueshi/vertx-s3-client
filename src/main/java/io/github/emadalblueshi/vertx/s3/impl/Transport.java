@@ -3,6 +3,7 @@ package io.github.emadalblueshi.vertx.s3.impl;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.LongFunction;
 
 import io.github.emadalblueshi.vertx.s3.S3ClientException;
@@ -45,6 +46,10 @@ import io.vertx.core.streams.ReadStream;
  *   recorded first, later body events are ignored, and the request is cancelled on a best-effort
  *   basis. That closes the connection if the response is still in flight; if it has already
  *   ended, the cancellation's own outcome is ignored.</li>
+ *   <li>A read can check the head of a successful response before its body is read, as
+ *   {@code getObject} and {@code getObjectStream} check a {@code 206}: a response that fails the
+ *   check fails the read with an {@link S3ClientException} whose outcome is known, without the
+ *   request's secrets, and the request is cancelled in the same way.</li>
  *   <li>Non-2xx responses fail with {@code S3ServiceException} ({@link ErrorMapper}), which never
  *   contains the client's secrets or the request's {@code Authorization} value
  *   ({@link Redaction}); everything else fails with {@link S3ClientException}, whose outcome is
@@ -69,6 +74,9 @@ final class Transport {
    */
   static final int MAX_BUFFERED_RESPONSE_SIZE = 4 * 1024 * 1024;
 
+  /** A check that finds nothing wrong with any response. */
+  private static final Function<HttpClientResponse, String> NO_CHECK = response -> null;
+
   private final ClientConfig config;
   /** The HTTP client, with the scope it is registered with, which only {@link #close()} closes. */
   private final ContextSupport.Owned<HttpClientAgent> owned;
@@ -91,7 +99,7 @@ final class Transport {
   Future<S3Response> execute(ContextSupport.Caller caller, S3Request request) {
     return execute(caller, request, MAX_BUFFERED_RESPONSE_SIZE,
       size -> clientException(request, true, "The response body exceeds the limit of " + MAX_BUFFERED_RESPONSE_SIZE
-        + " bytes" + (size >= 0 ? " (Content-Length " + size + ")" : ""), null));
+        + " bytes" + (size >= 0 ? " (Content-Length " + size + ")" : ""), null), NO_CHECK);
   }
 
   /**
@@ -99,13 +107,19 @@ final class Transport {
    *
    * @param tooLarge the failure for a body over the limit, given its {@code Content-Length}
    *     ({@code -1} when the length isn't known in advance)
+   * @param check what is wrong with a successful response to a read, from its head, or
+   *     {@code null} if nothing is; see {@link #reject}
    */
   Future<S3Response> execute(ContextSupport.Caller caller, S3Request request, int limit,
-                             LongFunction<S3ClientException> tooLarge) {
+                             LongFunction<S3ClientException> tooLarge, Function<HttpClientResponse, String> check) {
     AtomicBoolean sent = new AtomicBoolean();
     return recover(caller, request, sent::get, caller.onContext(() -> open(caller, request, sent).compose(response -> {
       if (!isSuccess(response)) {
         return failWithError(caller, response);
+      }
+      String problem = check.apply(response);
+      if (problem != null) {
+        return reject(caller, response, problem);
       }
       return readBody(caller, response, limit, tooLarge)
         .map(body -> new S3Response(response.statusCode(), response.statusMessage(), response.headers(), body,
@@ -119,13 +133,22 @@ final class Transport {
    * (truncated at {@link #MAX_BUFFERED_RESPONSE_SIZE}) and fail the Future before any body is
    * handed out. The response is paused in the task that delivers its head, so handlers attached
    * later (e.g. by a continuation running in a later task) miss nothing: while paused, Vert.x keeps
-   * the body and the end queued.
+   * the body and the end queued. A successful response that fails {@code check} fails the Future
+   * too, in that task, before it is paused (see {@link #reject}).
+   *
+   * @param check what is wrong with a successful response to a read, from its head, or
+   *     {@code null} if nothing is
    */
-  Future<HttpClientResponse> stream(ContextSupport.Caller caller, S3Request request) {
+  Future<HttpClientResponse> stream(ContextSupport.Caller caller, S3Request request,
+                                    Function<HttpClientResponse, String> check) {
     AtomicBoolean sent = new AtomicBoolean();
     return recover(caller, request, sent::get, caller.onContext(() -> open(caller, request, sent).compose(response -> {
       if (!isSuccess(response)) {
         return failWithError(caller, response);
+      }
+      String problem = check.apply(response);
+      if (problem != null) {
+        return reject(caller, response, problem);
       }
       response.pause();
       return caller.succeeded(response);
@@ -351,6 +374,32 @@ final class Transport {
     HostAndPort authority = HostAndPort.authority(host, config.defaultPort ? -1 : config.port);
     // On the caller's context (see open), so Vert.x binds the request, and the response events, to it
     return http.request(options).map(httpRequest -> httpRequest.authority(authority));
+  }
+
+  /**
+   * Fails a read with {@code problem}, which a check found in the head of a successful response:
+   * an {@link S3ClientException} whose outcome is known. The problem may quote the response, so the
+   * request's secrets are replaced in it first, then anything but printable US-ASCII. The response
+   * is {@linkplain #abandon abandoned}, its body unread: the connection is closed if the response
+   * is still arriving. Package-private for tests.
+   */
+  <T> Future<T> reject(ContextSupport.Caller caller, HttpClientResponse response, String problem) {
+    Future<T> failed = caller.failed(S3ClientException.outcomeKnown(printable(redaction(response).scrub(problem)), null));
+    abandon(response);
+    return failed;
+  }
+
+  /**
+   * {@code text} with every character but printable US-ASCII replaced by {@code ?}. Package-private
+   * for tests.
+   */
+  static String printable(String text) {
+    StringBuilder printable = new StringBuilder(text.length());
+    for (int i = 0; i < text.length(); i++) {
+      char c = text.charAt(i);
+      printable.append(c >= 0x20 && c <= 0x7E ? c : '?');
+    }
+    return printable.toString();
   }
 
   /** Reads an error response (truncated at the buffered limit) and fails with the mapped exception. */

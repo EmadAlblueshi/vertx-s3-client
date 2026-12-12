@@ -232,6 +232,8 @@ public interface S3Client {
    * (default 4 MiB). A larger object fails with an {@link S3ClientException} pointing to
    * {@link #getObjectStream(String, String)}: when the server announces the size, before any of
    * the body is read; otherwise as soon as the limit is crossed, and the download is abandoned.
+   * A {@code 206} response, which answers only a range, fails with an {@link S3ClientException}:
+   * its body isn't the whole object.
    *
    * @param bucket the bucket name
    * @param key the object key
@@ -247,6 +249,11 @@ public interface S3Client {
    * the {@link S3ObjectStream} is paused, carries the object's metadata, and its handlers run on
    * the calling context. <strong>Read it to the end or {@linkplain S3ObjectStream#cancel()
    * cancel} it</strong>: until then it holds a pooled connection.
+   * <p>
+   * The metadata also gives the response's {@linkplain S3ObjectMetadata#getStatusCode() status
+   * code}, {@code 200}, and the {@linkplain S3ObjectMetadata#getObjectSize() object's size}. A
+   * {@code 206} response, which answers only a range, fails the future with an
+   * {@link S3ClientException}, and the response is cancelled.
    *
    * @param bucket the bucket name
    * @param key the object key
@@ -258,10 +265,27 @@ public interface S3Client {
    * Downloads a byte range of an object as a stream (GetObject with {@code Range}).
    * <p>
    * {@code range} is a single HTTP byte range: {@code bytes=0-99} (the first 100 bytes),
-   * {@code bytes=100-} (from byte 100 to the end) or {@code bytes=-100} (the last 100 bytes). A
-   * malformed range fails with an {@link S3ClientException}; a range outside the object fails
-   * with an {@link S3ServiceException} ({@code InvalidRange}, HTTP 416). The stream's
-   * {@linkplain S3ObjectMetadata#getContentLength() content length} is the length of the range.
+   * {@code bytes=100-} (from byte 100 to the end) or {@code bytes=-100} (the last 100 bytes). The
+   * unit is case-insensitive, and sent as {@code bytes}. A malformed range fails with an
+   * {@link S3ClientException} before any request; a range outside the object fails with an
+   * {@link S3ServiceException} ({@code InvalidRange}, HTTP 416).
+   * <p>
+   * Before any of the body is read, the stream's {@linkplain S3ObjectStream#metadata() metadata}
+   * tells what the response carries:
+   * <ul>
+   *   <li>{@linkplain S3ObjectMetadata#getStatusCode() Status code} {@code 206}: the range, from
+   *   {@linkplain S3ObjectMetadata#getRangeStart() its first byte} to
+   *   {@linkplain S3ObjectMetadata#getRangeEnd() its last} (inclusive), clamped to the object as S3
+   *   does (e.g. {@code bytes=-100} of a 60-byte object is bytes 0 to 59), and the
+   *   {@linkplain S3ObjectMetadata#getObjectSize() object's size} ({@code -1} if the server didn't
+   *   give it). The client checks that the {@code Content-Range} and the {@code Content-Length}
+   *   describe the range S3 returns for {@code range}; if they don't, the future fails with an
+   *   {@link S3ClientException}, and the response is cancelled.</li>
+   *   <li>{@code 200}: the whole object, which a server may send instead of a range (RFC 9110
+   *   allows it). The range is {@code -1}.</li>
+   * </ul>
+   * Either way, the {@linkplain S3ObjectMetadata#getContentLength() content length} is the length
+   * of the body.
    *
    * @param bucket the bucket name
    * @param key the object key
@@ -276,6 +300,10 @@ public interface S3Client {
    * <p>
    * As with {@link #headBucket}, failures carry no S3 error code: a missing object fails with an
    * {@link S3ServiceException} with status code 404.
+   * <p>
+   * The object's size is the metadata's {@linkplain S3ObjectMetadata#getContentLength() content
+   * length}. Of the properties that describe what a read carries, only
+   * {@linkplain S3ObjectMetadata#getAcceptRanges() acceptRanges} is set.
    *
    * @param bucket the bucket name
    * @param key the object key

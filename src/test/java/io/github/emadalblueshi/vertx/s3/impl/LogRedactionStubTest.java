@@ -1,6 +1,7 @@
 package io.github.emadalblueshi.vertx.s3.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -279,6 +280,19 @@ class LogRedactionStubTest {
       assertEquals("InternalError: We encountered an internal error with token [REDACTED]. Please try again. "
         + "(HTTP 200 OK)", service.getMessage());
       assertEquals(Map.of(), service.getDetails());
+    });
+  }
+
+  /** A rejected 206 is quoted in the failure: what it echoes is redacted the same way. */
+  @Test
+  void aRejected206IsRedacted(VertxTestContext testContext) {
+    responder.set(request -> new Reply(206, "x").header("Content-Range", "bytes 0-0/1 "
+      + request.headers.get("Authorization") + " " + TOKEN + " " + SECRET_KEY));
+    expectFailure(testContext, client -> client.getObjectStream("my-bucket", "a.txt", "bytes=0-0"), e -> {
+      assertEchoed(TOKEN, SECRET_KEY, signature());
+      assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
+      assertEquals("Invalid 206 response to the range \"bytes=0-0\": Content-Range \"bytes 0-0/1 [REDACTED] [REDACTED] "
+        + "[REDACTED]\" is not bytes first-last/size or bytes first-last/*", e.getMessage());
     });
   }
 

@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.stream.Collector;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -25,7 +27,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import io.github.emadalblueshi.vertx.s3.NettyLeakCheck;
 import io.github.emadalblueshi.vertx.s3.NettyLeaks;
@@ -35,6 +39,8 @@ import io.github.emadalblueshi.vertx.s3.S3ClientOptions;
 import io.github.emadalblueshi.vertx.s3.S3CompletedPart;
 import io.github.emadalblueshi.vertx.s3.S3Credentials;
 import io.github.emadalblueshi.vertx.s3.S3ListObjectsOptions;
+import io.github.emadalblueshi.vertx.s3.S3ObjectMetadata;
+import io.github.emadalblueshi.vertx.s3.S3ObjectStream;
 import io.github.emadalblueshi.vertx.s3.S3PutObjectOptions;
 import io.github.emadalblueshi.vertx.s3.S3ServiceException;
 import io.vertx.core.Future;
@@ -1120,6 +1126,284 @@ class TransportStubTest {
         assertEquals(0, requests.get());
         testContext.completeNow();
       })));
+  }
+
+  // --- range metadata and the checks of a 206 ----------------------------------------------------
+
+  /** The object of the range tests: 10 bytes. */
+  private static final String DIGITS = "0123456789";
+
+  /**
+   * The range, as sent, the Content-Range of the 206, its first and last byte, and the object's
+   * size.
+   */
+  static Stream<Arguments> rangeForms() {
+    return Stream.of(
+      Arguments.of("bytes=2-4", "bytes=2-4", "bytes 2-4/10", 2L, 4L, 10L),
+      Arguments.of("bytes=5-99", "bytes=5-99", "bytes 5-9/10", 5L, 9L, 10L),
+      Arguments.of("bytes=7-", "bytes=7-", "bytes 7-9/10", 7L, 9L, 10L),
+      Arguments.of("bytes=-3", "bytes=-3", "bytes 7-9/10", 7L, 9L, 10L),
+      Arguments.of("bytes=-30", "bytes=-30", "bytes 0-9/10", 0L, 9L, 10L),
+      Arguments.of("Bytes=2-4", "bytes=2-4", "bytes 2-4/10", 2L, 4L, 10L),
+      Arguments.of("BYTES=-3", "bytes=-3", "Bytes 7-9/10", 7L, 9L, 10L),
+      Arguments.of("bytes=2-4", "bytes=2-4", "bytes 2-4/*", 2L, 4L, -1L),
+      Arguments.of("bytes=5-99", "bytes=5-99", "bytes 5-9/*", 5L, 9L, -1L),
+      Arguments.of("bytes=7-", "bytes=7-", "bytes 7-9/*", 7L, 9L, -1L),
+      Arguments.of("bytes=-3", "bytes=-3", "bytes 7-9/*", 7L, 9L, -1L),
+      Arguments.of("bytes=-30", "bytes=-30", "bytes 0-9/*", 0L, 9L, -1L));
+  }
+
+  /**
+   * Every range form, its end clamped to the object or not, and the object's size given or not
+   * ({@code /*}): the range is sent with its unit in lowercase, and the metadata gives the range
+   * the 206 carries before the body is read.
+   */
+  @ParameterizedTest
+  @MethodSource("rangeForms")
+  void aRangedStreamReportsTheRangeOfThe206(String range, String sent, String contentRange, long rangeStart,
+                                           long rangeEnd, long objectSize, VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    String body = DIGITS.substring((int) rangeStart, (int) rangeEnd + 1);
+    responder.set(c -> new Stub(206, body).header("Content-Range", contentRange).header("Accept-Ranges", "bytes"));
+    client.getObjectStream("bucket", "digits", range)
+      .compose(stream -> {
+        testContext.verify(() -> {
+          S3ObjectMetadata metadata = stream.metadata();
+          assertEquals(206, metadata.getStatusCode());
+          assertEquals(rangeStart, metadata.getRangeStart());
+          assertEquals(rangeEnd, metadata.getRangeEnd());
+          assertEquals(objectSize, metadata.getObjectSize());
+          assertEquals(body.length(), metadata.getContentLength());
+          assertEquals("bytes", metadata.getAcceptRanges());
+        });
+        return text(stream);
+      })
+      .eventually(client::close)
+      .onComplete(testContext.succeeding(text -> testContext.verify(() -> {
+        assertEquals(sent, last.get().headers.get("Range"));
+        assertEquals(body, text);
+        testContext.completeNow();
+      })));
+  }
+
+  /** A server may answer a range with the whole object (RFC 9110): it is passed on as such. */
+  @Test
+  void a200ToARangeIsPassedOnWithTheWholeObject(VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    responder.set(c -> new Stub(200, DIGITS).header("Accept-Ranges", "none"));
+    client.getObjectStream("bucket", "digits", "bytes=2-4")
+      .compose(stream -> {
+        testContext.verify(() -> assertWholeObject(stream.metadata(), 10, "none"));
+        return text(stream);
+      })
+      .eventually(client::close)
+      .onComplete(testContext.succeeding(text -> testContext.verify(() -> {
+        assertEquals("bytes=2-4", last.get().headers.get("Range"));
+        assertEquals(DIGITS, text);
+        testContext.completeNow();
+      })));
+  }
+
+  @Test
+  void aWholeObjectReportsItsSize(VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    responder.set(c -> new Stub(200, DIGITS).header("Accept-Ranges", "bytes"));
+    client.getObjectStream("bucket", "digits")
+      .compose(stream -> {
+        testContext.verify(() -> assertWholeObject(stream.metadata(), 10, "bytes"));
+        return text(stream);
+      })
+      .eventually(client::close)
+      .onComplete(testContext.succeeding(text -> testContext.verify(() -> {
+        assertNull(last.get().headers.get("Range"));
+        assertEquals(DIGITS, text);
+        testContext.completeNow();
+      })));
+  }
+
+  /** Without a Content-Length (a chunked body), the object's size is unknown. */
+  @Test
+  void aWholeObjectWithoutContentLengthHasAnUnknownSize(VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    responder.set(c -> new Stub(200, Buffer.buffer(DIGITS)).chunked());
+    client.getObjectStream("bucket", "digits")
+      .compose(stream -> {
+        testContext.verify(() -> assertWholeObject(stream.metadata(), -1, null));
+        return text(stream);
+      })
+      .eventually(client::close)
+      .onComplete(testContext.succeeding(text -> testContext.verify(() -> {
+        assertEquals(DIGITS, text);
+        testContext.completeNow();
+      })));
+  }
+
+  private static void assertWholeObject(S3ObjectMetadata metadata, long size, String acceptRanges) {
+    assertEquals(200, metadata.getStatusCode());
+    assertEquals(-1, metadata.getRangeStart());
+    assertEquals(-1, metadata.getRangeEnd());
+    assertEquals(size, metadata.getObjectSize());
+    assertEquals(size, metadata.getContentLength());
+    assertEquals(acceptRanges, metadata.getAcceptRanges());
+  }
+
+  /** A range outside the object: the 416 stays an S3ServiceException, with its status and code. */
+  @Test
+  void aRangeOutsideTheObjectFailsWithInvalidRange(VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    responder.set(c -> new Stub(416, "<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable"
+      + "</Message><ActualObjectSize>10</ActualObjectSize><RangeRequested>bytes=20-</RangeRequested></Error>"));
+    client.getObjectStream("bucket", "digits", "bytes=20-").eventually(client::close)
+      .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        S3ServiceException service = assertInstanceOf(S3ServiceException.class, e);
+        assertEquals(416, service.getStatusCode());
+        assertEquals("InvalidRange", service.getErrorCode());
+        assertEquals(Map.of("ActualObjectSize", "10", "RangeRequested", "bytes=20-"), service.getDetails());
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * The Content-Range and body of a 206 to bytes=2-4, whether it is chunked, and why it is
+   * rejected.
+   */
+  static Stream<Arguments> rejected206s() {
+    return Stream.of(
+      Arguments.of("bytes 2--4/10", "234", false,
+        "Content-Range \"bytes 2--4/10\" is not bytes first-last/size or bytes first-last/*"),
+      Arguments.of("bytes\t2-4/10", "234", false,
+        "Content-Range \"bytes?2-4/10\" is not bytes first-last/size or bytes first-last/*"),
+      Arguments.of("bytes */10", "234", false,
+        "Content-Range \"bytes */10\" is not bytes first-last/size or bytes first-last/*"),
+      Arguments.of("bytes 2-10/10", "23456789", false,
+        "Content-Range \"bytes 2-10/10\": the last byte is past the end of the object"),
+      Arguments.of("bytes 2-4/10", "23", false, "Content-Length 2 doesn't match the 3 bytes of Content-Range \"bytes 2-4/10\""),
+      Arguments.of("bytes 2-4/10", "234", true, "no Content-Length for the 3 bytes of Content-Range \"bytes 2-4/10\""),
+      Arguments.of("bytes 1-3/10", "123", false, "Content-Range \"bytes 1-3/10\" should be \"bytes 2-4/10\""),
+      Arguments.of("bytes 2-5/*", "2345", false, "Content-Range \"bytes 2-5/*\" should end at byte 4 at the latest"));
+  }
+
+  /**
+   * A 206 that fails a check fails the read with an S3ClientException whose outcome is known, and
+   * its connection is released. The stub sends the whole response at once, so the client rejects
+   * it while it arrives or after it has ended, depending on timing: with a pool of one connection,
+   * the next read gets a connection either way.
+   */
+  @ParameterizedTest
+  @MethodSource("rejected206s")
+  void aRejected206FailsTheReadAndReleasesItsConnection(String contentRange, String body, boolean chunked,
+                                                       String reason, VertxTestContext testContext) {
+    S3ClientOptions options = options(http.actualPort(), false);
+    options.getPoolOptions().setHttp1MaxSize(1);
+    S3Client client = S3Client.create(vertx, options);
+    responder.set(c -> (chunked ? new Stub(206, Buffer.buffer(body)).chunked() : new Stub(206, body))
+      .header("Content-Range", contentRange));
+    client.getObjectStream("bucket", "digits", "bytes=2-4")
+      .transform(ar -> {
+        testContext.verify(() -> {
+          assertTrue(ar.failed(), "the 206 was accepted");
+          assertFalse(assertInstanceOf(S3ClientException.class, ar.cause()).isOutcomeUnknown(), "a read");
+          assertEquals("Invalid 206 response to the range \"bytes=2-4\": " + reason, ar.cause().getMessage());
+        });
+        responder.set(c -> new Stub(200, "small"));
+        return client.getObject("bucket", "small");
+      })
+      .eventually(client::close)
+      .onComplete(testContext.succeeding(small -> testContext.verify(() -> {
+        assertEquals("small", small.toString());
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * The stub withholds the end of the body, so the client always rejects the 206 while it arrives:
+   * the connection is closed, and the client keeps working. Silo answers a suffix range on an
+   * empty object with this Content-Range.
+   */
+  @Test
+  void aRejected206StillArrivingClosesItsConnection(VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    responder.set(c -> new Stub(206, Buffer.buffer("x")).chunked().withholdEnd().header("Content-Range", "bytes 0--1/0"));
+    client.getObjectStream("bucket", "empty", "bytes=-1")
+      .transform(ar -> {
+        testContext.verify(() -> {
+          assertTrue(ar.failed(), "the 206 was accepted");
+          assertEquals("Invalid 206 response to the range \"bytes=-1\": Content-Range \"bytes 0--1/0\" is not "
+            + "bytes first-last/size or bytes first-last/*", ar.cause().getMessage());
+        });
+        responder.set(c -> new Stub(200, "small"));
+        return connectionClosed().compose(v -> client.getObject("bucket", "small"));
+      })
+      .eventually(client::close)
+      .onComplete(testContext.succeeding(small -> testContext.verify(() -> {
+        assertEquals("small", small.toString());
+        testContext.completeNow();
+      })));
+  }
+
+  /** S3 sends a 206 only for a range: one to a read without a range isn't the whole object. */
+  @Test
+  void a206ToAReadWithoutARangeIsRejected(VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    responder.set(c -> new Stub(206, "234").header("Content-Range", "bytes 2-4/10"));
+    client.getObjectStream("bucket", "digits")
+      .transform(ar -> {
+        testContext.verify(() -> {
+          assertTrue(ar.failed(), "the stream's 206 was accepted");
+          assertFalse(assertInstanceOf(S3ClientException.class, ar.cause()).isOutcomeUnknown(), "a read");
+          assertEquals("Invalid 206 response: the request has no range", ar.cause().getMessage());
+          assertNull(last.get().headers.get("Range"));
+        });
+        return client.getObject("bucket", "digits");
+      })
+      .eventually(client::close)
+      .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        assertFalse(assertInstanceOf(S3ClientException.class, e).isOutcomeUnknown(), "a read");
+        assertEquals("Invalid 206 response: the request has no range", e.getMessage());
+        assertNull(last.get().headers.get("Range"));
+        testContext.completeNow();
+      })));
+  }
+
+  /** A rejection's message keeps only printable US-ASCII: anything else becomes {@code ?}. */
+  @Test
+  void aRejectionShowsOnlyPrintableAscii() {
+    assertEquals("bytes ?-?/10 caf?", Transport.printable("bytes \t-\u0001/10 caf\u00e9"));
+  }
+
+  /** A rejected response is abandoned before any handler is attached: nothing is logged. */
+  @Test
+  void rejectingAResponseLogsNothing(VertxTestContext testContext) {
+    responder.set(c -> new Stub(206, "").header("Content-Length", "1000000").headersOnly());
+    Transport transport = transport(options(http.actualPort(), false));
+    expectNothingLogged(testContext, (caller, response) -> {
+        Future<Void> rejected = transport.reject(caller, response, "rejected");
+        return transport.close().transform(closed -> rejected);
+      },
+      outcome -> {
+        assertFalse(assertInstanceOf(S3ClientException.class, outcome.cause()).isOutcomeUnknown(), "a read");
+        assertEquals("rejected", outcome.cause().getMessage());
+      });
+  }
+
+  @Test
+  void headObjectSetsOnlyAcceptRangesOfTheRangeMetadata(VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    responder.set(c -> new Stub(200, "").header("Content-Length", "10").header("Accept-Ranges", "bytes"));
+    client.headObject("bucket", "digits").eventually(client::close).onComplete(testContext.succeeding(m -> testContext.verify(() -> {
+      assertEquals("bytes", m.getAcceptRanges());
+      assertEquals(10, m.getContentLength());
+      assertEquals(-1, m.getStatusCode());
+      assertEquals(-1, m.getRangeStart());
+      assertEquals(-1, m.getRangeEnd());
+      assertEquals(-1, m.getObjectSize());
+      testContext.completeNow();
+    })));
+  }
+
+  /** Reads {@code stream} to its end, as text. */
+  private static Future<String> text(S3ObjectStream stream) {
+    return stream.collect(Collector.of(Buffer::buffer, Buffer::appendBuffer, Buffer::appendBuffer)).map(Buffer::toString);
   }
 
   /**

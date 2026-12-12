@@ -759,6 +759,9 @@ Order rationale: options come before the transport, which consumes them (endpoin
 - **ETags** are returned exactly as sent, including their quotes. `getEtag()` is the generated name.
 - **Non-ASCII metadata values are rejected, not RFC 2047-encoded** (owner decision). The javadoc and manual tell callers to URL-encode such values themselves, or to keep them in the key or their own database.
 - **No `Content-Range` exposure** on ranged streams for now (owner decision); `headObject` gives the total size.
+  *(Superseded by the owner decisions of 2026-12-04 and 2026-12-11: `1.0.0-RC.3` reports a `206`'s
+  range and the object's size; see "Range metadata, `1.0.0-RC.3`, and conditional reads,
+  `1.1.0`".)*
 - **`cancel()`** uses Vert.x 5's `HttpClientRequest.cancel()` (it closes an HTTP/1.1 connection that is in flight), then resumes the response to drain anything already received. The stream's exception handler receives `S3ClientException("The object stream was cancelled")` unless the stream had already ended, so `pipeTo` fails instead of hanging.
 - **`collect()` resumes the paused stream**, as `pipeTo` does. Vert.x's default `collect` doesn't resume, so it would hang on a paused stream.
 - **Finding:** Vert.x 5.2.3 `HttpClientResponseImpl` drops body chunks while no handler is set, and throws when a handler is set after the end. `ObjectStreamImpl` therefore attaches its own handlers at construction, on the paused response.
@@ -1806,6 +1809,13 @@ part uploads. Design decisions (owner, 2026-11-22):
       - the range is the one S3 should return for the request, after its clamping. With
         `bytes a-b/*`, that is what the request alone fixes: `a` for `bytes=first-` and
         `bytes=first-last`, `b` at most `last`, and at most `suffix` bytes for `bytes=-suffix`.
+    - A `206` without `Content-Length`, whose body is chunked, stays rejected, while
+      `bytes a-b/*` is accepted (owner decision, 2026-12-12). With `/*` only the object's size is
+      unknown: the relay still learns before the body what its contract needs, the body's length.
+      Without `Content-Length` it can't, and the `b - a + 1` check is the owner's decision of
+      2026-12-11. Every backend tested so far sends `Content-Length` on a `206`: the object
+      suites' ranged reads check it, and pass on Silo and on Ceph RGW. If one ever sends a chunked
+      `206`, the fix is to count the body's bytes and check them at its end, not to drop the check.
     - A `200` answer to a ranged request is passed on: `statusCode` is `200`, and the body is the
       whole object, which a relay may serve as is (RFC 9110 lets a server ignore `Range`).
     - A `416` stays an `S3ServiceException` with status `416` and code `InvalidRange`. Silo's
@@ -1814,6 +1824,23 @@ part uploads. Design decisions (owner, 2026-11-22):
     - The range unit becomes case-insensitive, as RFC 9110 defines it, and the range is sent in
       canonical form: `Bytes=0-9` goes out as `bytes=0-9` (Silo answers `Bytes=0-9` with the
       whole object, Ceph RGW with the range).
+  - Done on 2026-12-12 (step 6 below): `S3ObjectMetadata` has the five properties, set from the
+    response head before the stream is handed out, and `headObject` sets only `acceptRanges`. The
+    transport checks a read's successful head in the task that delivers it. A `206` that fails the
+    checks above fails the read with an `S3ClientException` whose outcome is known, its message
+    quoting the `Content-Range` through the response's redaction, and the request is cancelled, as
+    for a body over its limit. A `206` to a read without a range, `getObject` or `getObjectStream`
+    without one, is rejected too: S3 sends a `206` only for a range, and its body isn't the whole
+    object. `ObjectRequestsTest` covers the `Content-Range` parser and every check, each rejection
+    with its reason. `TransportStubTest` covers every range form, clamped ends, `/*`, a `200`
+    passed on, a `416`, and rejected `206`s, released with a pool of one connection or closed while
+    still arriving, with nothing logged. The context suites check the metadata against Silo, with a
+    mixed-case unit that Silo would answer with the whole object, and a rejected `206`, on every
+    caller kind. In a scratch copy, 19 mutations (the unit sent as given, or matched
+    case-sensitively in a range or a `Content-Range`; no check, or none on `getObject`; a `206`
+    without a range accepted; no cancel, or a cancel without a handler; no redaction; no printable
+    filter; no clamping of either end; five of the checks removed in turn; the size taken from the
+    `Content-Length`; `Accept-Ranges` not read) each fail only the tests meant to catch them.
 - **Vert.x 5.2.4 for `1.0.0-RC.3`** (owner decisions, 2026-12-11 and 2026-12-12):
   - Exactly 5.2.4, for this release candidate: it must match the Vert.x version of another
     library that a consumer pins together with this one.

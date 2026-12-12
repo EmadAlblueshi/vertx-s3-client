@@ -307,14 +307,15 @@ public final class S3ClientImpl implements S3Client {
         S3Request.object(HttpMethod.GET, bucket, key, List.of(), null), limit,
         size -> S3ClientException.outcomeKnown("The object is larger than the getObject limit of " + limit + " bytes"
           + (size >= 0 ? " (" + size + " bytes)" : "") + ": use getObjectStream, or raise "
-          + "S3ClientOptions.maxBufferedObjectSize", null)))
+          + "S3ClientOptions.maxBufferedObjectSize", null),
+        response -> ObjectRequests.partialContentProblem(null, response.statusCode(), response.headers())))
       .map(response -> response.body);
   }
 
   @Override
   public Future<S3ObjectStream> getObjectStream(String bucket, String key) {
     ContextSupport.Caller caller = ContextSupport.capture(vertx);
-    return objectStream(caller, bucket, key, objectProblem(bucket, key), List.of());
+    return objectStream(caller, bucket, key, objectProblem(bucket, key), null);
   }
 
   @Override
@@ -324,7 +325,7 @@ public final class S3ClientImpl implements S3Client {
     if (problem == null) {
       problem = ObjectRequests.rangeProblem(range);
     }
-    return objectStream(caller, bucket, key, problem, List.of(Map.entry("Range", String.valueOf(range))));
+    return objectStream(caller, bucket, key, problem, problem == null ? ObjectRequests.canonicalRange(range) : null);
   }
 
   @Override
@@ -647,10 +648,18 @@ public final class S3ClientImpl implements S3Client {
       () -> transport.execute(caller, S3Request.bucket(method, bucket, body))).mapEmpty();
   }
 
+  /**
+   * Streams an object, or the {@code range} of it ({@code null} for the whole object), in canonical
+   * form. A {@code 206} is checked against the range before the stream is handed out, and the
+   * stream's metadata describes what the response carries.
+   */
   private Future<S3ObjectStream> objectStream(ContextSupport.Caller caller, String bucket, String key, String problem,
-                                              List<Map.Entry<String, String>> headers) {
-    return call(caller, problem, () -> transport.stream(caller, S3Request.object(HttpMethod.GET, bucket, key, headers, null))
-      .map(response -> new ObjectStreamImpl(vertx, caller, response, ObjectRequests.metadata(response.headers()))));
+                                              String range) {
+    List<Map.Entry<String, String>> headers = range == null ? List.of() : List.of(Map.entry("Range", range));
+    return call(caller, problem, () -> transport.stream(caller, S3Request.object(HttpMethod.GET, bucket, key, headers, null),
+        response -> ObjectRequests.partialContentProblem(range, response.statusCode(), response.headers()))
+      .map(response -> new ObjectStreamImpl(vertx, caller, response,
+        ObjectRequests.streamMetadata(response.statusCode(), response.headers()))));
   }
 
   private String objectProblem(String bucket, String key) {

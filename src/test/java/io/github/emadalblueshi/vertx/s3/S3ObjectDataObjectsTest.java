@@ -21,12 +21,20 @@ class S3ObjectDataObjectsTest {
     S3ObjectMetadata empty = new S3ObjectMetadata();
     assertEquals(-1, empty.getContentLength());
     assertEquals(Map.of(), empty.getUserMetadata());
+    assertEquals(-1, empty.getStatusCode());
+    assertEquals(-1, empty.getRangeStart());
+    assertEquals(-1, empty.getRangeEnd());
+    assertEquals(-1, empty.getObjectSize());
+    assertNull(empty.getAcceptRanges());
 
     S3ObjectMetadata metadata = new S3ObjectMetadata().setContentLength(10).setContentType("text/plain").setEtag("\"e\"")
-      .setLastModified(Instant.parse("2026-11-20T10:15:30Z")).setUserMetadata(Map.of("k", "v"));
+      .setLastModified(Instant.parse("2026-11-20T10:15:30Z")).setUserMetadata(Map.of("k", "v")).setStatusCode(206)
+      .setRangeStart(90).setRangeEnd(99).setObjectSize(100).setAcceptRanges("bytes");
     JsonObject json = metadata.toJson();
     assertEquals(new JsonObject().put("contentLength", 10L).put("contentType", "text/plain").put("etag", "\"e\"")
-      .put("lastModified", "2026-11-20T10:15:30Z").put("userMetadata", new JsonObject().put("k", "v")), json);
+      .put("lastModified", "2026-11-20T10:15:30Z").put("userMetadata", new JsonObject().put("k", "v"))
+      .put("statusCode", 206).put("rangeStart", 90L).put("rangeEnd", 99L).put("objectSize", 100L)
+      .put("acceptRanges", "bytes"), json);
     assertEquals(json, new S3ObjectMetadata(json).toJson());
     assertEquals(json, new S3ObjectMetadata(metadata).toJson());
     assertThrows(UnsupportedOperationException.class, () -> metadata.getUserMetadata().put("x", "y"));
