@@ -1,5 +1,70 @@
 # AGENTS.md — vertx-s3-client
 
+This library follows the rules in [`docs/VERTX_LIBRARY_RULES.md`](docs/VERTX_LIBRARY_RULES.md)
+(owner decision, 2026-12-13), with its library profile (§0 of the rules) below. That file is an
+identical copy of its master copy: never edit it here; a change goes to the master copy first.
+Where this file and the rules disagree, stop and ask the owner.
+
+## Library profile
+- **Purpose:** an asynchronous Vert.x 5 client for Amazon S3 and S3-compatible storage: bucket
+  and object operations, multipart uploads and a presigner; not a clone of the AWS SDK (see
+  "Scope and non-goals").
+- **Reference behavior:** the Amazon S3 API as AWS documents it. Requests and presigned URLs are
+  signed with AWS Signature Version 4, checked against the AWS SigV4 test suite and AWS's
+  published presign examples. Where an S3-compatible server differs (Silo, Ceph RGW), the tests
+  make the difference an explicit per-backend expectation (see "Testing rules").
+- **Packages:** the API in `io.github.emadalblueshi.vertx.s3`, the implementation in
+  `io.github.emadalblueshi.vertx.s3.impl`, and the manual's snippets in `examples` (compiled,
+  not shipped). The module `io.github.emadalblueshi.vertx.s3` exports only the API package.
+  Maven coordinates: `io.github.emadalblueshi:vertx-s3-client` (see "Coordinates & layout" and
+  "Package layout").
+- **Java:** 11, the Vert.x 5 minimum: main and test code compile with `--release 11`. CI runs
+  JDK 11, 17, 21 and 25, the virtual-thread tests on 21 and 25 only (see "CI").
+- **Codegen and docgen:** both, as in the official Vert.x clients (see "Tech stack"). Codegen:
+  `@VertxGen` on every API interface, so the processor rejects any signature outside the Vert.x
+  vocabulary at compile time; `@DataObject` options and models with generated JSON converters;
+  and `@ModuleGen(name = "vertx-s3-client", groupPackage = "io.github.emadalblueshi")`. Docgen:
+  the manual, generated from `src/main/asciidoc` and the compiled `examples` package, as the
+  official manuals are.
+- **Units:** a duration is an amount and a `TimeUnit`, in Vert.x's order (the presigner's
+  expiry), with Java-only `Duration` overloads; a point in time is a `java.time.Instant` in a
+  data object, ISO-8601 in its JSON; sizes and positions are bytes, as a `long` (the
+  `maxBufferedObjectSize` option an `int`), and `-1` where unknown.
+- **Core principles:** R1, R2 and R4 apply; R3 doesn't, as the library delivers no messages
+  (see "Core principles").
+- **Internal Vert.x APIs:** only in `impl.ContextSupport`, each type listed in
+  `PackagePolicyTest.ALLOWED_INTERNAL_TYPES` (see "Vert.x internal API policy", with the owner's
+  decisions and the checks on every Vert.x bump):
+  - `ContextInternal` and `PromiseInternal`: Futures bound to the caller's context
+    (`ContextInternal.promise()`).
+  - `VertxInternal`, `CloseableResource` and `Closeable`: the client registers with its owner as
+    Vert.x's own `HttpClient` does (`VertxInternal.registerResource`); a refused registration
+    names its owner (`ContextInternal.closeFuture()` compared with `VertxInternal.closeFuture()`).
+  - `ContextBuilder` and `CloseFuture`: the `HttpClient`'s own scope
+    (`VertxInternal.contextBuilder()`, `ContextInternal.dispatch`), so that the client aborts its
+    uploads before its `HttpClient` closes.
+  - `logging.LoggerFactory`: the one warning the library logs.
+- **Test servers:** Silo (`docker.io/pgsty/silo`, `RELEASE.2026-11-12T00-00-00Z`), the default,
+  over HTTP and HTTPS; Ceph RGW (`quay.io/ceph/ceph`, `v20.2.5`), opt-in with
+  `S3_TEST_CEPH=true` and a weekly CI job. The External profile tests any S3 service configured
+  by `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY` and `S3_SECRET_KEY` (optionally
+  `S3_PATH_STYLE=false`), is skipped without them and runs only on the owner's machine; gate 7
+  runs it for `1.0.0` (see "Commands" and "Testing rules").
+- **Soaks:** one clean 8-hour soak per release candidate (gate 5), of its exact release commit,
+  on demand and never in CI (see "Commands", and "Phase 6 — release checklist" in the plan).
+- **Versions and tags:** `1.0.0-RC.N`, tagged `v1.0.0-RC.N`, then `1.0.0`, tagged `v1.0.0`, with
+  `-SNAPSHOT` versions between releases. The release job fails unless the tag is `v` followed by
+  the pom's version.
+- **Visibility and publishing:** a public GitHub repository. CI's release job signs a `v*` tag's
+  build and uploads it to the Central Portal, and the owner publishes it to Maven Central by hand
+  (`autoPublish` is off). Pushes to `master` deploy `-SNAPSHOT` versions to the Central Portal's
+  snapshot repository. The GitHub releases are the release notes; there is no CHANGELOG (see
+  "CI", and "Phase 6 — release checklist" in the plan).
+- **Known issues:** a reset request can keep its connection (Vert.x issue #6614), and a full,
+  bounded event-loop task queue loses completions from other threads, both under "S3
+  conventions" and in "Known issues" in the plan. Known workarounds: none (see "No workarounds"
+  under "Core principles").
+
 ## Scope and non-goals (owner decision, 2026-11-20; applies to every remaining step)
 **Goal:** a simple, clean, lean, efficient Vert.x S3 client for basic bucket and object operations,
 plus a presigner. **Not** a clone of the AWS SDK.
@@ -165,7 +230,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
 - Public type names are `S3`-prefixed and must not clash with JDK, Vert.x or common library
   names. No generic names like `Credentials`, `Options` or `Bucket`. Deliberate exception:
   `S3Client`, `S3Presigner` and `S3Exception` keep the same names as AWS SDK v2 types (owner
-  decision). The user docs tell code importing both libraries to use fully qualified names.
+  decision, 2026-11-20). The user docs tell code importing both libraries to use fully
+  qualified names.
 - Generated JSON converters are the one exception in the API package. Vert.x codegen generates
   an `XConverter` next to each data object `X`: a public class with only package-private
   methods, even with `publicConverter = false`, as in Vert.x core. `PackagePolicyTest` allows
@@ -175,6 +241,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   scheme, host and port. The presigner reuses `S3ClientOptions` (owner decision D1, 2026-11-21):
   its one presigner-only field is the optional `publicEndpoint` (where presigned URLs point;
   defaults to `endpoint`, validated like it). Don't add a separate presigner options type.
+  Shared pools (`setShared(true)` and `setName(...)` on that `HttpClientOptions`) are untested
+  and not promised: no doc may claim them (owner decision, 2026-12-13).
 
 ## Build tooling policy
 - The revamp is about the API. Change build tooling **only where a recorded decision requires
@@ -858,7 +926,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   full-handshake session softly, and that session keeps every session later resumed from it
   reachable (`SSLSessionImpl.childSessions`), so with a large heap the live heap grows with every
   new connection for hours, although the GC would reclaim it all under pressure. Thresholds change
-  only with the owner's approval. If main code changes after the owner's 8-hour run, it runs again.
+  only with the owner's approval. The owner's 8-hour run soaks the exact release commit, and any
+  change after it means a new run (owner decision, 2026-12-13).
   The workload copies into a second bucket (owner decision, 2026-12-04), and checkpoints count the
   leftover objects in both buckets. Each range form, with clamped ends, is an operation of its own
   that checks all five properties and the body against the stored object, and a range is

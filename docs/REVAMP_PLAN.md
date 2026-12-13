@@ -84,8 +84,9 @@ published before these gates pass, and the first published version is `1.0.0-RC.
    explicitly dropped by the owner (2026-11-21) and can be added in 1.x without breaking
    anything; its CopyObject returns in `1.0.0-RC.2` (owner decision, 2026-12-04).
 2. **Vert.x idiom audit done and applied.** The library looks, feels and behaves like an
-   official Vert.x client. The API shape is final after this gate. The report and the owner's
-   decisions on it: [`VERTX_IDIOM_AUDIT.md`](VERTX_IDIOM_AUDIT.md).
+   official Vert.x client. The API shape is final after this gate. The owner's decisions on the
+   report are under "Vert.x idiom audit (2026-11-21)"; the report was replaced by
+   [`VERTX_LIBRARY_RULES.md`](VERTX_LIBRARY_RULES.md) (owner decision, 2026-12-13).
 3. **Docs complete:**
    - README;
    - the docgen manual;
@@ -162,6 +163,7 @@ own soak (owner decisions, 2026-12-04 and 2026-12-11). `1.0.0` then waits for ga
 - A review of the build plugins' versions, including whether a `maven-javadoc-plugin` release
   avoids the pre-release libraries that 3.7.0 loads (see "Vert.x 5.2.4 for `1.0.0-RC.3`"); no
   plugin change in `1.0.0-RC.3` (owner decision, 2026-12-12).
+- Whether the tests move to JUnit 6, which needs Java 17 (owner decision, 2026-12-13).
 
 **1.1.0 candidates:**
 - Conditional reads: `If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since`
@@ -172,8 +174,8 @@ own soak (owner decisions, 2026-12-04 and 2026-12-11). `1.0.0` then waits for ga
   reused array `StreamingUpload` hashes through would avoid it. HTTP only: production uses
   HTTPS, which hashes nothing (owner decision, 2026-12-02).
 
-**Audit numbering:** the idiom audit's decisions ([`VERTX_IDIOM_AUDIT.md`](VERTX_IDIOM_AUDIT.md))
-are A1–A6. They were R1–R6 until 2026-12-03, renamed everywhere they are referenced so they can't
+**Audit numbering:** the idiom audit's decisions (see "Vert.x idiom audit (2026-11-21)") are
+A1–A6. They were R1–R6 until 2026-12-03, renamed everywhere they are referenced so they can't
 clash with the core principles R1–R4 when those land in the repository (owner decisions,
 2026-12-02 and 2026-12-03).
 
@@ -814,8 +816,33 @@ Done in a separate **BREAKING** commit between steps 5 and 6, which revised deci
   - The in-process compiler API (`javax.tools`) in a test: the tests run inside the library's module, which doesn't read `java.compiler`; surefire would need extra flags.
 
 ### Vert.x idiom audit (2026-11-21)
-- The report, the owner's decisions and the order of the changes are in
-  [`VERTX_IDIOM_AUDIT.md`](VERTX_IDIOM_AUDIT.md). It is gate 2.
+- The report compared the library with the official sources at tag `5.2.3` (core, sql and pg,
+  mail, redis, codegen and lang-kotlin) and with the Mutiny bindings 4.1.1, built on Vert.x
+  5.2.3, compiling what it claimed about codegen. It is gate 2. It was replaced by
+  [`VERTX_LIBRARY_RULES.md`](VERTX_LIBRARY_RULES.md) (owner decision, 2026-12-13), whose "Feel at
+  home" rule covers what it checked; the repository's history keeps it, as
+  `docs/VERTX_IDIOM_AUDIT.md`. The owner's decisions on it (2026-11-21):
+  - A1: `@VertxGen` on `S3Client` and `S3ObjectStream`, `@CacheReturn` on `metadata()`, explicit
+    `@Fluent` on the `ReadStream` overrides, and codegen `@Nullable` on the `putObject` ETag and
+    on the nullable options parameters of `putObject` and `listObjects`, as in `MailClient`,
+    `Redis`, sql's `RowStream` and core's `HttpClientResponse`. With `@Nullable`, Kotlin types
+    the ETag `String?` (checked with kotlinc 2.4).
+  - A2: `S3Exception` extends `VertxException`, as sql's `DatabaseException`, mail's
+    `SMTPException` and core's `HttpClosedException`; `S3ServiceException` has no stack trace, as
+    their server-reported errors, while `S3ClientException` keeps its own. The service/client
+    split mirrors pg's `PgException` and other failures. The names echo the AWS SDK's
+    `SdkServiceException` and `SdkClientException`, kept as Vert.x has no better convention.
+  - A3: static credentials only, fully JSON, instead of the recommended credentials `Supplier`
+    overload (the form of redis's `createStandaloneClient`); see "A3 + A6 applied" below.
+  - A4: the presigner's signatures; see "A4 recorded" below.
+  - A5: the manual, adding the Mutiny note to the recommendation; see "A5 applied" below.
+  - A6: `userMetadata`, adding `putUserMetadata` to the recommendation; see "A3 + A6 applied"
+    below.
+  - Not done: a builder type, `createShared`, Mutiny or Kotlin artifacts, unwrapping transport
+    exceptions.
+  - Shared pools, which the report expected from `setShared(true)` and `setName(...)` on the
+    composed `HttpClientOptions`: untested and not promised, so no doc may claim them (owner
+    decision, 2026-12-13).
 - Applied as separate commits, each reviewed diff first: A1 + A2 (codegen annotations,
   exceptions), A3 + A6 (static JSON credentials only, `userMetadata`), A5 (manual), A4 (Phase 3
   presigner signatures).
@@ -832,9 +859,9 @@ Done in a separate **BREAKING** commit between steps 5 and 6, which revised deci
   the warning is expected, owner decision 2026-11-21).
   The AWS SDK section is a NOTE. The file example opens the file first. The HTTP example sets
   `Content-Length`, uses `send`, and cancels on the response's close handler and on a failed
-  `send`. Correction to the audit: `send` alone doesn't notice a disconnect (see the report). A
-  stub test proves the pattern. The Mutiny cancellation behavior is a NOTE. The WARNING banner
-  stayed until `1.0.0-RC.1` (removed with gate 3).
+  `send`. Correction to the audit: `send` alone doesn't notice a disconnect (AGENTS.md records
+  the rule under "S3 conventions"). A stub test proves the pattern. The Mutiny cancellation
+  behavior is a NOTE. The WARNING banner stayed until `1.0.0-RC.1` (removed with gate 3).
 - **A4 recorded** in "Phase 3 — presigner API": `String` URLs, `long` + `TimeUnit` expiry plus
   Java-only `Duration` overloads (owner revision of "`long` seconds"), `Clock` only as an impl
   test hook, codegen-legal signatures verified by compiling. This completes the audit's changes
@@ -1994,6 +2021,45 @@ part uploads. Design decisions (owner, 2026-11-22):
     1.0-beta-10 and `org.eclipse.sisu.inject` 0.9.0.M2, both through `maven-javadoc-plugin`
     3.7.0, unchanged since `1.0.0-RC.1`. The plugins' versions are reviewed after `1.0.0` (see
     "After 1.0.0").
+- **The rules for idiomatic Vert.x Java libraries** (owner decision, 2026-12-13):
+  [`VERTX_LIBRARY_RULES.md`](VERTX_LIBRARY_RULES.md) is an identical copy of its master copy,
+  never edited here: a change goes to the master copy first. AGENTS.md references it and starts
+  with the library profile its §0 asks for. It replaces the idiom audit's report, whose
+  decisions stay under "Vert.x idiom audit (2026-11-21)". Where AGENTS.md or this plan disagrees
+  with it, the owner decides.
+  - The ten changes proposed for the master copy on 2026-12-13 go into a v3 of the rules after
+    `1.0.0-RC.3`, applied to every copy at once; until then this repository keeps the identical
+    file (owner decision, 2026-12-13). They concern its spelling, workarounds, the default
+    branch, unmarked rules, a docgen `examples` package, reference behavior, facts outside the
+    library profile, executor exceptions, external profiles before a release candidate, and
+    where a library's own wording of a principle goes.
+  - Exceptions to the rules (owner decisions, 2026-12-13):
+    - The `examples` package (the manual's snippets, compiled and not shipped) sits beside the
+      API and `impl` packages, where §3 has "everything else ….impl".
+    - `S3Client`, `S3Presigner` and `S3Exception` keep the names of AWS SDK v2 types (owner
+      decision, 2026-11-20, under "Phase 2 — answers recorded (2026-11-20)"), where §2 asks for
+      no clashes.
+    - The `RejectedExecutionException` that `S3Client.create` can throw while a bounded
+      event-loop task queue is full stays a recorded known issue (see "Known issues"), as R1
+      allows, where §2 says "never a raw executor exception".
+    - JUnit 6, which needs Java 17, and the review of the build plugins' versions wait until
+      after `1.0.0` (see "After 1.0.0"), where §8 asks for the latest stable versions.
+    - The default branch: a release merges into `master` by a merge commit or a fast-forward,
+      never a squash, and the commit back to `-SNAPSHOT` follows it there (see
+      "Phase 6 — release checklist"), where §10 says it moves only at release, by fast-forward.
+  - For `1.0.0-RC.3` (owner decisions, 2026-12-13):
+    - The 8-hour soak runs on the exact release commit; an earlier commit with the same `src`
+      no longer counts (see "Phase 6 — release checklist").
+    - Before the release commit, this plan gets one section per core principle, as §1 asks
+      ("Rn. rule text" / "In this library:" / "Enforced by:"). A case without a test is a gap,
+      closed or recorded before the release.
+    - The release also needs a report-only privacy scan (§5) and one independent review pass of
+      the changes since `1.0.0-RC.2` by a fresh session, whose blockers (breaks of R1–R4) are
+      fixed and the rest listed. "All backend suites green" (§7) means Silo and Ceph RGW; the
+      External profile stays gate 7, for `1.0.0`.
+  - Done on 2026-12-13 (after step 9 below): the rules, AGENTS.md's reference to them and its
+    library profile, the report removed, every link to it now pointing to the rules or to
+    "Vert.x idiom audit (2026-11-21)", and the decisions above recorded.
 - **`1.0.0-RC.3`, order of work** (2026-12-11). Each step is shown to the owner as a diff first,
   verified with `mvn verify` on JDK 25, 21, 17 and 11 and the release dry run (JDK 17 from the CI
   change after step 4 on; owner decision, 2026-12-12), and committed by the owner:
@@ -2035,6 +2101,7 @@ part uploads. Design decisions (owner, 2026-11-22):
      mark of 1,013 MiB with `-Xmx512m`, so a container sized by the README's rule, 512 MiB above
      the heap's maximum, would have had 11 MiB to spare. The manual also notes the known issue
      of a full, bounded event-loop task queue (owner decision, 2026-12-12; see "Known issues").
+     Then, as a separate small step, the rules for idiomatic Vert.x Java libraries (see above).
      - Done on 2026-12-13: the manual's "Reads and their connections" says, for each way a read
        ends, whether its connection goes back to the pool or is closed; "Relaying ranges to HTTP
        clients" relays a `Range` request with `Examples.relayRange`; "Errors" names the
@@ -2293,8 +2360,8 @@ the concrete steps.
      the release version (here `1.0.0-RC.1`).
      - The manual takes `${maven.version}` from the pom, and the `User-Agent` version is filtered
        from it at build time.
-     - The 8-hour soak (gate 5) runs on this commit. If it ran on an earlier commit instead,
-       nothing under `src` may differ: `git diff <soaked commit> HEAD -- src` is empty.
+     - The 8-hour soak (gate 5) runs on this exact commit, and any change after it means a new
+       soak (owner decision, 2026-12-13).
   3. Once the soak passes, merge the branch into `master`, keeping the commits (a merge commit or a
      fast-forward, not a squash). CI's snapshot deploy skips a version without `-SNAPSHOT`.
   4. Dispatch the `Ceph RGW` workflow (gate 6) and the `Release dry run` workflow on `master`, and
@@ -2364,6 +2431,11 @@ the concrete steps.
   - When `1.0.0-RC.3` is ready to tag, the owner gets a short release note: the tag, the Maven
     coordinates, the Vert.x and Java versions, the changes since `1.0.0-RC.2`, and the known
     issues (Vert.x #6614, while it is open upstream).
+  - Owner decisions, 2026-12-13 (see "The rules for idiomatic Vert.x Java libraries" under
+    "Release sequence after 1.0.0-RC.1"): this plan's R1–R4 sections come before the release
+    commit, and the 8-hour soak runs on that exact commit. The release also needs a report-only
+    privacy scan and one independent review pass of the changes since `1.0.0-RC.2`; its backend
+    suites are Silo and Ceph RGW.
 - [ ] Publish the generated manual (e.g. GitHub Pages, from `mvn -DskipTests package site`) and
   link it from the README's "Documentation" section instead of the manual's source.
 - [x] Gate 6 for `1.0.0-RC.1`: the Ceph suites green locally (2026-11-26, and 2026-12-02 on its
