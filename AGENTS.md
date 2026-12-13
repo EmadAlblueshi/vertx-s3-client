@@ -940,21 +940,31 @@ and any addition to the public API means a new RC.
   then `NettyLeaks.collect()` runs (two confirmed GCs) and everything is measured idle. Hard
   violations stop the run at once: a leak report, an unexpected outcome, a request waiting for a
   connection or in flight when idle, a `CLOSE_WAIT` socket, more sockets than the pools hold, an
-  open multipart upload or leftover object, the heap past twice its growth limit. The trends
-  (`SoakLimits`) are judged at the end against the median of the first three checkpoints after
-  warm-up. The documented command caps the heap at 512 MiB. The test JVM clears soft references at
-  every GC (`-XX:SoftRefLRUPolicyMSPerMB=0`, checked at start): the JDK's TLS 1.3 client caches each
-  full-handshake session softly, and that session keeps every session later resumed from it
-  reachable (`SSLSessionImpl.childSessions`), so with a large heap the live heap grows with every
-  new connection for hours, although the GC would reclaim it all under pressure. Thresholds change
-  only with the owner's approval. The owner's 8-hour run soaks the exact release commit, and any
-  change after it means a new run (owner decision, 2026-12-13).
+  open multipart upload, a leftover object or temporary bucket, the heap past twice its growth
+  limit. The trends (`SoakLimits`) are judged at the end against the median of the first three
+  checkpoints after warm-up. The documented command caps the heap at 512 MiB. The test JVM clears
+  soft references at every GC (`-XX:SoftRefLRUPolicyMSPerMB=0`, checked at start): the JDK's TLS 1.3
+  client caches each full-handshake session softly, and that session keeps every session later
+  resumed from it reachable (`SSLSessionImpl.childSessions`), so with a large heap the live heap
+  grows with every new connection for hours, although the GC would reclaim it all under pressure.
+  Thresholds change only with the owner's approval. The owner's 8-hour run soaks the exact release
+  commit, and any change after it means a new run (owner decision, 2026-12-13).
   The workload copies into a second bucket (owner decision, 2026-12-04), and checkpoints count the
-  leftover objects in both buckets. Each range form, with clamped ends, is an operation of its own
-  that checks all five properties and the body against the stored object, and a range is
-  cancelled at its first chunk, then read again on the same client. Every `S3ClientException` the
-  soak expects must report `isOutcomeUnknown()` `false`, and a failure whose outcome is unknown is
-  never expected (owner decisions, 2026-12-11 and 2026-12-12).
+  leftover objects in both buckets. It creates, finds and deletes a temporary bucket of its own, and
+  checkpoints count the buckets left besides those two; an operation reads a fixture through
+  `collect`, `pipeTo` and `pipe().to`, each checked against the stored object (owner decision,
+  2026-12-13). Each range form, with clamped ends, is an operation of its own that checks all five
+  properties and the body against the stored object, and a range is cancelled at its first chunk,
+  then read again on the same client. Every `S3ClientException` the soak expects must report
+  `isOutcomeUnknown()` `false`, and a failure whose outcome is unknown is never expected (owner
+  decisions, 2026-12-11 and 2026-12-12). The soak covers every public operation (§7 of the rules).
+  The calls it never makes differ from those it makes only by an options argument or the expiry's
+  type: `putObject`, `putFile` and `createMultipartUpload` with non-null `S3PutObjectOptions`,
+  `presignGet` with `S3PresignGetOptions`, the `String` forms of `presignPut` and
+  `presignUploadPart`, and the `Duration` overloads. They add at most request headers or signed
+  query parameters, not resources, and the integration suites cover them: the `Duration` overloads
+  through their `TimeUnit` forms, which `S3PresignerTest` checks give the same results (owner
+  decision, 2026-12-13).
 - XML tests cover escaping and rejection of DTD/external-entity payloads.
 - No `*Blocking` calls on event-loop threads in tests. Tests are independent (no ordering, no
   shared static client state across test classes).

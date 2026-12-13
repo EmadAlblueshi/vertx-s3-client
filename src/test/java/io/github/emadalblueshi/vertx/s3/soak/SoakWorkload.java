@@ -14,6 +14,7 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collector;
 
 import io.github.emadalblueshi.vertx.s3.S3Client;
 import io.github.emadalblueshi.vertx.s3.S3ClientException;
@@ -28,6 +29,7 @@ import io.github.emadalblueshi.vertx.s3.S3PresignUploadPartOptions;
 import io.github.emadalblueshi.vertx.s3.S3PresignedRequest;
 import io.github.emadalblueshi.vertx.s3.S3Presigner;
 import io.github.emadalblueshi.vertx.s3.S3ServiceException;
+import io.github.emadalblueshi.vertx.s3.backend.TestResources;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
@@ -39,13 +41,15 @@ import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.RequestOptions;
 import io.vertx.core.streams.ReadStream;
+import io.vertx.core.streams.WriteStream;
 
 /**
  * The soak's operations, picked by weight. Each verifies its outcome (digests, sizes, statuses,
  * error types) and fails on anything unexpected; an expected error is a success. An expected
  * {@link S3ClientException} must report a known outcome, and a failure whose outcome is unknown is
- * never expected. Every object a worker creates, a copy in the second bucket included, is deleted,
- * and every multipart upload is completed or aborted, by the same operation.
+ * never expected. Every object a worker creates, a copy in the second bucket included, and every
+ * temporary bucket are deleted, and every multipart upload is completed or aborted, by the same
+ * operation.
  */
 final class SoakWorkload {
 
@@ -64,7 +68,9 @@ final class SoakWorkload {
     LISTING("listing", 8),
     ERRORS("expected error", 10),
     MULTIPART("multipart lifecycle", 4),
-    COPY("copy", 8);
+    COPY("copy", 8),
+    BUCKET("bucket lifecycle", 2),
+    COLLECT_PIPES("collect, pipeTo, pipe", 4);
 
     final String label;
     final int weight;
@@ -176,6 +182,10 @@ final class SoakWorkload {
         return expectedError(key, dice);
       case COPY:
         return copy(key, dice);
+      case BUCKET:
+        return bucketLifecycle();
+      case COLLECT_PIPES:
+        return collectAndPipes(dice);
       case MULTIPART:
       default:
         return client.createMultipartUpload(bucket, key, null).compose(uploadId -> client.listParts(bucket, key, uploadId)
@@ -428,6 +438,51 @@ final class SoakWorkload {
       }));
   }
 
+  /**
+   * Finds the soak's bucket with headBucket, then creates a temporary bucket, finds it, deletes it,
+   * and expects headBucket to answer 404. A temporary bucket left behind is found at the next
+   * checkpoint.
+   */
+  private Future<Long> bucketLifecycle() {
+    String temporary = TestResources.uniqueBucketName();
+    return client.headBucket(bucket)
+      .compose(v -> client.createBucket(temporary))
+      .compose(v -> client.headBucket(temporary))
+      .compose(v -> client.deleteBucket(temporary))
+      .compose(v -> expectFailure(client.headBucket(temporary), S3ServiceException.class, 404));
+  }
+
+  /**
+   * Reads a fixture three times, through {@code collect}, {@code pipeTo} and {@code pipe().to},
+   * each checked against the stored object: its size and digest.
+   */
+  private Future<Long> collectAndPipes(Random dice) {
+    int size = FIXTURE_SIZES[dice.nextInt(FIXTURE_SIZES.length)];
+    String key = FIXTURES + size;
+    DigestSink piped = new DigestSink();
+    DigestSink pipedThrough = new DigestSink();
+    return client.getObjectStream(bucket, key)
+      .compose(stream -> stream.collect(Collector.of(Digested::new, Digested::update, Digested::combine)))
+      .compose(collected -> checkDigested(collected, size, "collect"))
+      .compose(v -> client.getObjectStream(bucket, key))
+      .compose(stream -> stream.pipeTo(piped))
+      .compose(v -> checkSink(piped, size, "pipeTo"))
+      .compose(v -> client.getObjectStream(bucket, key))
+      .compose(stream -> stream.pipe().to(pipedThrough))
+      .compose(v -> checkSink(pipedThrough, size, "pipe().to"))
+      .map(3L * size);
+  }
+
+  private Future<Long> checkSink(DigestSink sink, int size, String via) {
+    return sink.ended ? checkDigested(sink.digested, size, via)
+      : Future.failedFuture(new AssertionError(via + " completed without ending its destination"));
+  }
+
+  private Future<Long> checkDigested(Digested read, int size, String via) {
+    return check(read.count == size && MessageDigest.isEqual(read.digest.digest(), digests.get(size)),
+      via + " read " + read.count + " bytes (expected " + size + ") or other content");
+  }
+
   private Future<Long> listing(Random dice) {
     int kind = dice.nextInt(3);
     if (kind == 0) {
@@ -658,6 +713,59 @@ final class SoakWorkload {
       this.status = status;
       this.etag = etag;
       this.body = body;
+    }
+  }
+
+  /** The size and digest of what a stream delivered. */
+  private static final class Digested {
+    final MessageDigest digest = sha256();
+    long count;
+
+    void update(Buffer chunk) {
+      digest.update(chunk.getBytes());
+      count += chunk.length();
+    }
+
+    static Digested combine(Digested left, Digested right) {
+      throw new IllegalStateException("a stream is collected in order, never in parts");
+    }
+  }
+
+  /** A destination that digests what it's given, and records that it was ended. */
+  private static final class DigestSink implements WriteStream<Buffer> {
+    final Digested digested = new Digested();
+    boolean ended;
+
+    @Override
+    public WriteStream<Buffer> exceptionHandler(Handler<Throwable> handler) {
+      return this;
+    }
+
+    @Override
+    public Future<Void> write(Buffer data) {
+      digested.update(data);
+      return Future.succeededFuture();
+    }
+
+    @Override
+    public Future<Void> end() {
+      ended = true;
+      return Future.succeededFuture();
+    }
+
+    @Override
+    public WriteStream<Buffer> setWriteQueueMaxSize(int maxSize) {
+      return this;
+    }
+
+    @Override
+    public boolean writeQueueFull() {
+      return false;
+    }
+
+    @Override
+    public WriteStream<Buffer> drainHandler(Handler<Void> handler) {
+      return this;
     }
   }
 

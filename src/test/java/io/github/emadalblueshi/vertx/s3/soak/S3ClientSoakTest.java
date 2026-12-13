@@ -51,9 +51,9 @@ import io.vertx.core.metrics.MetricsOptions;
  * {@code S3_SOAK_DURATION} (e.g. {@code 8h}, {@code 15m}), copies into a second bucket included.
  * Eight workers share one client, as an application does. Every 30 s a sample is taken under load;
  * at each checkpoint the workers finish their operations, two garbage collections run, Netty
- * reports any leak, and memory, threads, open files, connections, sockets, multipart uploads and
- * leftover objects (in both buckets) are measured. A hard violation stops the run at once; the
- * trends are judged at the end. The report goes to {@code target/soak}.
+ * reports any leak, and memory, threads, open files, connections, sockets, multipart uploads,
+ * leftover objects (in both buckets) and temporary buckets are measured. A hard violation stops
+ * the run at once; the trends are judged at the end. The report goes to {@code target/soak}.
  * <p>
  * The test JVM must clear soft references at every garbage collection
  * ({@code -XX:SoftRefLRUPolicyMSPerMB=0}, through {@code -DargLine}): otherwise the JDK's softly
@@ -220,7 +220,7 @@ class S3ClientSoakTest {
       settle();
       SoakReport.Sample checkpoint = measure();
       checkpoint.uploads = await(client.listMultipartUploads(bucket, null)).size();
-      checkpoint.leftovers = leftovers(bucket) + leftovers(copies);
+      checkpoint.leftovers = leftovers(bucket) + leftovers(copies) + temporaryBuckets();
       report.checkpoints.add(checkpoint);
       hardChecks(checkpoint);
     } finally {
@@ -237,6 +237,15 @@ class S3ClientSoakTest {
     return await(client.listObjects(name, new S3ListObjectsOptions().setPrefix(SoakWorkload.WORKER_PREFIX))).getObjects().size();
   }
 
+  /**
+   * How many temporary buckets are left, i.e. buckets other than the soak's two: none, once the
+   * workers have finished their operations.
+   */
+  private int temporaryBuckets() throws Exception {
+    return (int) await(client.listBuckets()).getBuckets().stream()
+      .filter(b -> !b.getName().equals(bucket) && !b.getName().equals(copies)).count();
+  }
+
   private void hardChecks(SoakReport.Sample c) {
     if (c.queued != 0 || c.inFlight != 0) {
       report.violation("idle, yet " + c.queued + " requests waiting for a connection and " + c.inFlight + " in flight");
@@ -248,7 +257,8 @@ class S3ClientSoakTest {
       report.violation(c.connections + " connections, " + c.established + " sockets (limit " + limits.maxConnections + ")");
     }
     if (c.uploads != 0 || c.leftovers != 0) {
-      report.violation("idle, yet " + c.uploads + " multipart uploads open and " + c.leftovers + " objects left");
+      report.violation("idle, yet " + c.uploads + " multipart uploads open and " + c.leftovers
+        + " objects or temporary buckets left");
     }
     List<SoakReport.Sample> after = new ArrayList<>();
     for (SoakReport.Sample sample : report.checkpoints) {

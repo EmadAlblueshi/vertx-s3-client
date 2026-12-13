@@ -94,7 +94,7 @@ final class SoakReport {
       sockets <= limits.maxConnections && max(checkpoints, s -> s.connections) <= limits.maxConnections);
     hard("CLOSE_WAIT sockets (max at checkpoints) · after close", max(checkpoints, s -> s.closeWait) + " · " + afterClose,
       "0 · no sockets, no connections", max(checkpoints, s -> s.closeWait) == 0 && afterClose.startsWith("none"));
-    hard("open multipart uploads · leftover objects (max at checkpoints)",
+    hard("open multipart uploads · leftover objects and buckets (max at checkpoints)",
       max(checkpoints, s -> s.uploads) + " · " + max(checkpoints, s -> s.leftovers), "0 · 0",
       max(checkpoints, s -> s.uploads) + max(checkpoints, s -> s.leftovers) == 0);
     long unexpected = ops.values().stream().mapToLong(stats -> stats.unexpected).sum();

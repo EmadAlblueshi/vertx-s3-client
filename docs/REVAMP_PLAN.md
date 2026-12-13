@@ -427,7 +427,13 @@ published before these gates pass, and the first published version is `1.0.0-RC.
 4. **Netty leak detection at `paranoid` in the test runs, with zero leak reports.**
 5. **Soak test:** a long-running (e.g. 8 h) mixed workload against Silo, covering every public
    operation (§7 of the rules; owner decision, 2026-12-13), with the weights of `SoakWorkload.Op`
-   (see "Gate 5 — soak").
+   (see "Gate 5 — soak"). The calls it never makes differ from those it makes only by an options
+   argument or the expiry's type: `putObject`, `putFile` and `createMultipartUpload` with non-null
+   `S3PutObjectOptions`, `presignGet` with `S3PresignGetOptions`, the `String` forms of `presignPut`
+   and `presignUploadPart`, and the `Duration` overloads. They add at most request headers or signed
+   query parameters, not resources, and the integration suites cover them: the `Duration` overloads
+   through their `TimeUnit` forms, which `S3PresignerTest` checks give the same results (owner
+   decision, 2026-12-13).
 
    It asserts flat memory and no leaked connections. It runs on demand, never in regular CI.
    Each release candidate's code gets its own 8-hour run (owner decision, 2026-12-02):
@@ -1417,10 +1423,11 @@ part uploads. Design decisions (owner, 2026-11-22):
     That's 28 connections at most.
   - Fixtures of 1 KiB, 4 MiB and 24 MiB, and 50 keys to list. Uploads read files of exact sizes
     from a temporary directory.
-  - A worker deletes every object it creates, and completes or aborts every multipart upload it
-    starts, in the same operation.
-- **Workload** (weights out of 110: 100 at first, 102 with the copy of `1.0.0-RC.2`, 110 with the
-  range forms and the cancel mid-range of `1.0.0-RC.3`). Every outcome is verified (digests, sizes,
+  - A worker deletes every object and temporary bucket it creates, and completes or aborts every
+    multipart upload it starts, in the same operation.
+- **Workload** (weights out of 116: 100 at first, 102 with the copy of `1.0.0-RC.2`, 110 with the
+  range forms and the cancel mid-range of `1.0.0-RC.3`, 116 with its bucket lifecycle and its reads
+  through `collect`, `pipeTo` and `pipe().to`). Every outcome is verified (digests, sizes,
   statuses, error types), and an expected error counts as a success:
   - buffered round trip, 20: put, get, head, delete; 0 B to 1 MiB.
   - streamed download, 12: a fixture, digest-checked; one in four reads with a slow consumer.
@@ -1442,6 +1449,10 @@ part uploads. Design decisions (owner, 2026-11-22):
     key, a completion with a wrong ETag.
   - multipart lifecycle, 4: create, list parts, abort.
   - copy, 8 (since `1.0.0-RC.2`; see "Release sequence after 1.0.0-RC.1").
+  - bucket lifecycle, 2 (since `1.0.0-RC.3`): `headBucket` on the soak's bucket, then a temporary
+    bucket created, found with `headBucket`, deleted, and `headBucket` answering 404.
+  - collect, pipeTo, pipe, 4 (since `1.0.0-RC.3`): a fixture read three times, through `collect`,
+    `pipeTo` and `pipe().to`, each digest-checked.
 - **Silo's trash:**
   - Silo moves deleted objects' data to `.minio.sys/tmp/.trash` and purges it every 5 min by
     default. At the soak's rate (about 150 MiB/s) that's tens of GiB, and the first validation runs
@@ -1471,7 +1482,7 @@ part uploads. Design decisions (owner, 2026-11-22):
   | requests waiting for a connection; requests in flight | 0 when idle | every checkpoint |
   | `CLOSE_WAIT` sockets | 0 when idle; no socket or connection left after closing | every checkpoint; the end |
   | sockets to the server; connections | at most 28, the pools' sizes | every sample (sockets); every checkpoint (both) |
-  | open multipart uploads; leftover objects | 0 when idle | every checkpoint |
+  | open multipart uploads; leftover objects and temporary buckets | 0 when idle | every checkpoint |
   | live heap | at most 64 MiB above the baseline | every checkpoint |
   | live heap, Netty direct memory, JVM direct buffers | growth at most 32 MiB; slope at most 4 MiB/h, judged over at least 1 h | the end |
   | threads; open files besides the sockets to the server | at most 2 and 8 above the baseline | the end |
