@@ -34,7 +34,7 @@ class S3SignatureV4Test {
   private static final String SECRET_KEY = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
   private static final Instant NOW = Instant.parse("2026-11-20T10:15:30.123Z");
 
-  // --- path: encoded once, '/' kept, no normalisation -------------------------------------------
+  // --- path: encoded once, '/' kept, no normalization -------------------------------------------
 
   @Test
   void pathIsEncodedOnceKeepingSlashes() {
@@ -44,7 +44,7 @@ class S3SignatureV4Test {
   }
 
   @Test
-  void pathIsNotNormalised() {
+  void pathIsNotNormalized() {
     assertEquals("/bucket/dir//x/./y/../z", S3SignatureV4.encodePath("/bucket/dir//x/./y/../z"));
     assertEquals("/", S3SignatureV4.encodePath("/"));
   }

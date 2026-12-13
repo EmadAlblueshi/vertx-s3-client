@@ -17,7 +17,9 @@ import io.vertx.core.streams.ReadStream;
  * <strong>Context guarantee:</strong> every asynchronous method captures the caller's Vert.x
  * context at call time and completes its {@link Future} on that context, whether the caller is
  * an event-loop, worker or virtual-thread verticle. Called from a non-Vert.x thread, the Future
- * completes on a Vert.x event-loop context.
+ * completes on the context {@code Vertx.getOrCreateContext()} returns there: an event-loop
+ * context with a default {@code Vertx}, or a context on the executor an
+ * {@code EventExecutorProvider} supplies for that thread.
  * <p>
  * Failures are {@link S3Exception}s: an {@link S3ServiceException} when the server returned an
  * error response, an {@link S3ClientException} for everything else (connection, TLS, invalid

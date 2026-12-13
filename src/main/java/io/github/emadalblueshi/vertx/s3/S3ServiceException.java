@@ -6,7 +6,10 @@ import java.util.Map;
 
 /**
  * The server answered with an error response: HTTP status 3xx, 4xx or 5xx, or an {@code <Error>}
- * document in the {@code 200} response of CompleteMultipartUpload (the status code is then 200).
+ * document in the {@code 200} response of CompleteMultipartUpload or CopyObject (the status code
+ * is then 200). A {@code 502}, {@code 503} or {@code 504} without an error code may come from a
+ * proxy or load balancer while the request goes on: after a write, treat its outcome as unknown
+ * (see {@link S3ClientException#isOutcomeUnknown()}).
  * <p>
  * {@link #getErrorCode()} is the S3 error code from the response's {@code <Error>} document,
  * e.g. {@code NoSuchBucket}, {@code AccessDenied}, {@code SignatureDoesNotMatch}. It is

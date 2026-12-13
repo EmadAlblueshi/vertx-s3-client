@@ -16,7 +16,7 @@ import io.github.emadalblueshi.vertx.s3.S3ServiceException;
  *   further fields.</li>
  *   <li>Without one (HEAD requests, {@code 304}, empty bodies): the HTTP status; the request ids
  *   come from the {@code x-amz-request-id} / {@code x-amz-id-2} headers.</li>
- *   <li>With a non-XML body (a proxy's HTML page, JSON): the status plus a short, sanitised
+ *   <li>With a non-XML body (a proxy's HTML page, JSON): the status plus a short, sanitized
  *   excerpt of the body.</li>
  * </ul>
  * {@code x-amz-bucket-region} (sent with region errors and redirects) is added as

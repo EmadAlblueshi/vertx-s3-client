@@ -75,7 +75,7 @@ class S3SignatureV4SiloTest {
     String bucket = "/" + bucketName("keys");
     // Keys with empty, "." or ".." segments ("a//b", "a/./b") are valid on AWS, but MinIO-compatible
     // servers reject them (XMinioInvalidObjectName / XMinioInvalidResourceName). That the signer
-    // doesn't normalise them is unit-tested in S3SignatureV4Test.
+    // doesn't normalize them is unit-tested in S3SignatureV4Test.
     List<String> keys = List.of("dir/a b+c%~ü.txt", "*()'!@$&=;:,?#[]", "emoji-\uD83D\uDE80/x y.bin");
     Future<Response> chain = send(vertx, BACKEND.region(), HttpMethod.PUT, bucket, List.of(), null)
       .map(r -> expectStatus(r, 200));

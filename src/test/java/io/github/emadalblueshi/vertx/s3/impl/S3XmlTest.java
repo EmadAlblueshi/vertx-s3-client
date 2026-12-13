@@ -59,7 +59,7 @@ class S3XmlTest {
   }
 
   @Test
-  void declaredEncodingIsHonoured() {
+  void declaredEncodingIsHonored() {
     byte[] latin1 = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r>café</r>".getBytes(StandardCharsets.ISO_8859_1);
     assertEquals("café", S3Xml.parse(latin1).text());
   }

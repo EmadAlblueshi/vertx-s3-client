@@ -26,7 +26,7 @@ import java.util.TreeMap;
  *   <li>The canonical query is sorted by encoded name, then encoded value, and every name and
  *   value is RFC 3986-encoded (the original kept insertion order).</li>
  *   <li>The canonical URI is the S3 path encoded <em>once</em>, keeping {@code /}, with no
- *   normalisation: {@code //}, {@code .} and {@code ..} are significant in S3 keys. The original
+ *   normalization: {@code //}, {@code .} and {@code ..} are significant in S3 keys. The original
  *   signed the raw path.</li>
  *   <li>Inputs are never mutated. {@link #sign} returns the headers to add, and rejects requests
  *   that already carry signer-managed headers (the original wrote into the caller's options,
@@ -220,7 +220,7 @@ final class S3SignatureV4 {
     return HashUtil.hex(HashUtil.hmacSha256(signingKey(dateStamp, secretKey), stringToSign));
   }
 
-  /** Canonical headers: lower-case names, sorted, with repeated names merged and values normalised. */
+  /** Canonical headers: lower-case names, sorted, with repeated names merged and values normalized. */
   private static TreeMap<String, String> canonicalHeaders(Request request, List<Map.Entry<String, String>> added) {
     TreeMap<String, String> headers = new TreeMap<>();
     headers.put("host", normalizeValue(request.host));
@@ -273,7 +273,7 @@ final class S3SignatureV4 {
   // --- encoding helpers shared with the transport, so the wire request equals what is signed ---
 
   /**
-   * S3 canonical URI and wire path: every segment encoded once, {@code /} kept, no normalisation.
+   * S3 canonical URI and wire path: every segment encoded once, {@code /} kept, no normalization.
    *
    * @param path the decoded path, starting with {@code /} (e.g. {@code /bucket/my key.txt})
    */

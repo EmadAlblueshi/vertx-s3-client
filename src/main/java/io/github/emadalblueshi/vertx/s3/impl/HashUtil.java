@@ -41,7 +41,7 @@ final class HashUtil {
     }
   }
 
-  /** A fresh, unshared HMAC-SHA256 instance initialised with {@code key}. */
+  /** A fresh, unshared HMAC-SHA256 instance initialized with {@code key}. */
   static Mac hmacSha256(byte[] key) {
     Mac mac;
     try {
@@ -52,7 +52,7 @@ final class HashUtil {
     try {
       mac.init(new SecretKeySpec(key, HMAC_SHA_256));
     } catch (GeneralSecurityException e) {
-      throw new IllegalStateException("Cannot initialise " + HMAC_SHA_256, e);
+      throw new IllegalStateException("Cannot initialize " + HMAC_SHA_256, e);
     }
     return mac;
   }

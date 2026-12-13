@@ -15,7 +15,7 @@ import io.vertx.core.buffer.Buffer;
  *   <li>{@code &}, {@code <} and {@code >} are always escaped, plus {@code "} and {@code '} in
  *   attributes.</li>
  *   <li>Carriage returns are written as {@code &#xD;} (attributes also escape tab and line feed),
- *   so the parser's line-end normalisation can't alter values such as S3 keys.</li>
+ *   so the parser's line-end normalization can't alter values such as S3 keys.</li>
  *   <li>Characters that XML 1.0 cannot represent at all (most C0 controls, unpaired surrogates,
  *   U+FFFE/U+FFFF) are rejected with {@link IllegalArgumentException}. A request with such a key
  *   can't be expressed in XML.</li>

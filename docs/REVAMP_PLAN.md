@@ -19,7 +19,9 @@ plus a presigner. **Not** a clone of the AWS SDK.
 - `S3ClientException.isOutcomeUnknown()` (owner decisions, 2026-12-04 and 2026-12-11), in
   `1.0.0-RC.3`: `true` only when a request that could change stored state was sent and its result
   wasn't read; `false` for argument errors, a closed client, failures before sending, aborted
-  uploads (nothing stored) and read failures.
+  uploads (nothing stored) and read failures. The public factories
+  `S3ClientException.outcomeUnknown(String, Throwable)` and `outcomeKnown(String, Throwable)` set
+  it; the constructor leaves it `true` (owner decision, 2026-12-12).
 - `putObject` from a stream or file. Multipart is used internally, only when required, through
   the same operations as the public multipart API below.
 - Multipart uploads of large files uploaded directly by browser and mobile clients (owner
@@ -57,6 +59,308 @@ presigned POST, ListBuckets pagination, per-operation timeout settings, a retry 
   proposal below are a historical record. Where they list missing features or options, this
   section decides.
 
+## Core principles (owner decisions, 2026-12-04, 2026-12-05 and 2026-12-13)
+The rules' core principles (see [`VERTX_LIBRARY_RULES.md`](VERTX_LIBRARY_RULES.md), §1), one
+section each: the rule's text, its cases in this library, and the tests that enforce each case. A
+case marked **Gap** has no test yet: before the release commit, each gap is closed or recorded,
+the way the owner chose for it (owner decision, 2026-12-13). Test names are `Class#method`; a
+`*TestBase` runs on every backend that extends it, and `S3ClientContextTestBase` on all four
+caller kinds (the event-loop, worker, virtual-thread and non-Vert.x-thread suites).
+
+### R1. Every future completes
+Every future completes: on success, failure, timeout, close(), undeploy of the owning verticle,
+Vertx.close(), cancel and connection loss (incl. reconnect/drain); never pending forever, never
+completed twice; every wait the library itself starts is bounded by the library; waits on the
+network are bounded by the connection idle timeout, which the docs require in production; any
+exception is a recorded known issue.
+
+In this library:
+1. Every operation completes on success and on failure: on the caller's context for an
+   event-loop, worker or virtual-thread verticle; for a non-Vert.x thread, on the context
+   `Vertx.getOrCreateContext()` returns there: an event-loop context with a default `Vertx`, or a
+   context on the executor an `EventExecutorProvider` supplies for that thread.
+2. `close()` fails every operation in progress and every later one, and completes; a second
+   `close()` completes too.
+3. Undeploying the verticle that created the client closes it as `close()` does.
+4. `Vertx.close()` closes the client as `close()` does; `S3Client.create` on a closing or closed
+   `Vertx` throws, with nothing created, or closes what it created.
+5. `S3ObjectStream.cancel()` completes and never fails; the stream then delivers its cancellation
+   once, after `cancel()` returns, and a `collect`, `pipeTo` or `pipe` started later fails.
+6. Connection loss: before sending, after sending, while a body arrives, on a paused object
+   stream, and during an upload. The library never reconnects or retries: a request on a pooled
+   connection the server has closed fails like any lost connection. Drain: a streamed request
+   whose server stops reading waits for it, and the source stays paused meanwhile.
+7. Never completed twice: once a result is decided, later events are ignored; an object stream
+   delivers at most one terminal event.
+8. Waits the library starts: the close grace (`S3ClientImpl.CLOSE_GRACE_MILLIS`, a
+   `Vertx.timer`), a close that starts while a client is being created (it waits for the
+   constructor), the hashing of a large body over plain HTTP (`executeBlocking`), and the paging of
+   `listParts` and `listMultipartUploads` (page limits, markers that must advance).
+9. Waits on the network: bounded by `HttpClientOptions.setIdleTimeout`, which the README, the
+   manual and the javadoc require in production.
+10. Exceptions, each a recorded known issue: Vert.x issue #6614 (a reset request can keep its
+    connection, and closing waits for it) and a full, bounded event-loop task queue (see
+    "Known issues").
+11. A client used after its `Vertx` is closed: the `S3Client` javadoc says "Don't use a client
+    after its `Vertx` is closed: Vert.x can no longer deliver results".
+12. `close()`, an undeploy or `Vertx.close()` while an object stream is open (paused or flowing).
+
+Enforced by:
+1. `S3ClientContextTestBase` (47 tests, every public operation, successes and failures, run by
+   `S3ClientEventLoopContextTest`, `S3ClientWorkerContextTest`,
+   `S3ClientVirtualThreadContextTest` and `S3ClientNonVertxThreadContextTest`), with the
+   harness's controls in `ContextHarnessSelfTestBase` (e.g. `hangingOperationFails`,
+   `futureCompletedFromPlainThreadFails`, and for a non-Vert.x thread
+   `alreadyCompletedContextLessFutureFailsForANonVertxCaller` and
+   `futureBoundToAWorkerContextFailsForANonVertxCaller`). The non-Vert.x checks cover a default
+   `Vertx`; none uses an `EventExecutorProvider`.
+2. `TransportStubTest#closedClientFailsAndCloseIsIdempotent`;
+   `S3ClientContextTestBase#closeCompletesOnCallerContext`,
+   `#operationOnClosedClientFailsOnCallerContext`;
+   `CopyObjectStubTest#closingTheClientFailsAnInFlightCopy`,
+   `#aClosedClientFailsWithoutAnyRequest`;
+   `StreamingUploadStubTest#closingTheClientResetsThePartInFlightAndAborts`,
+   `#closingTheClientResetsTheFilePartsAndAborts`,
+   `#closingTheClientDuringASentPutObjectLeavesTheOutcomeUnknown`,
+   `#aClientClosedWhileItsFileIsCheckedFailsBeforeSending`.
+3. `S3ClientCloseHookTest` (3 tests);
+   `StreamingUploadStubTest#undeployAbortsTheUploadInProgressOnAnEventLoop`,
+   `#undeployAbortsTheUploadInProgressOnAWorker`,
+   `#undeployAbortsTheUploadInProgressOnAVirtualThread`;
+   `CopyObjectStubTest#undeployingTheOwningVerticleFailsAnInFlightCopy`.
+4. `S3ClientImplLifecycleTest#closingVertxClosesTheClient`;
+   `StreamingUploadStubTest#closingVertxAbortsTheUploadOfAClientCreatedInAVerticle`,
+   `#closingVertxAbortsTheUploadOfAClientCreatedOutsideAVerticle`;
+   `S3ClientImplRegistrationTest` (the closed, closing and `stop()` cases on every caller kind);
+   `ContextSupportTest#createOwnedThrowsWhatCreateThrowsAndClosesTheScope`.
+5. `TransportStubTest#cancelDeliversTheCancellationAfterItReturnsOnAnEventLoop`,
+   `#cancelDeliversTheCancellationAfterItReturnsOnAWorker`,
+   `#cancelDeliversTheCancellationAfterItReturnsOnAVirtualThread`, `#cancelAfterTheEndIsANoOp`,
+   `#cancelReleasesThePooledConnection`;
+   `ResponseOrderingTest#streamCancelSucceedsWhenTheResponseHadAlreadyEnded`,
+   `#streamCancelSucceedsWhenCancellingThrows`;
+   `S3ClientContextTestBase#cancelCompletesOnCallerContext`,
+   `#cancelBeforePipeToFailsItOnCallerContext`;
+   `S3ClientObjectTestBase#cancelledStreamReleasesItsConnection`,
+   `#aCancelMidRangeReleasesItsConnection`; the soak's cancel operations.
+6. `TransportStubTest#connectionRefusedBecomesClientException`,
+   `#aConnectionLostAfterSendingLeavesTheOutcomeUnknownForWritesOnly`,
+   `#aConnectionLostWhileReadingStillFailsTheBody`,
+   `#aPausedObjectStreamLeaksNothingWhenItsConnectionCloses`;
+   `CopyObjectStubTest#aLostConnectionFailsTheCopy`;
+   `S3ClientContextTestBase#closeRightAfterTheHeadFailsCollectOnCallerContext`,
+   `#closeRightAfterTheHeadFailsPipeToOnCallerContext`,
+   `#closeRightAfterTheHeadFailsPipeOnCallerContext`,
+   `#failureBeforeCollectFailsItOnCallerContext`, `#failureBeforePipeToFailsItOnCallerContext`,
+   `#failureBeforePipeFailsItOnCallerContext`;
+   `StreamingUploadStubTest#aPartLostAfterSendingLeavesTheOutcomeKnownAndAborts`,
+   `#aCompletionLostAfterSendingLeavesTheOutcomeUnknown`;
+   `RelayStubTest#aStreamFailingMidBodyClosesTheConnectionOfABodyWithALength`,
+   `#aStreamFailingMidBodyLeavesAChunkedBodyWithoutItsLastChunk`. Drain:
+   `StreamingUploadStubTest#sourceIsPausedWhileAFullPartWaitsForTheUploadInFlight`,
+   `#aStalledServerPausesTheFileInsteadOfBuffering`.
+7. `ResponseOrderingTest` (8 tests);
+   `S3ClientContextTestBase#lateExceptionHandlerIsCalledExactlyOnce`; the three
+   `TransportStubTest` cancel tests of 5 (the exception handler runs once).
+8. `StreamingUploadStubTest#anUnansweredAbortHoldsTheCloseForTheGraceAtMost`,
+   `#undeployDuringAnUnansweredAbortCompletesOnAnEventLoop`,
+   `#undeployDuringAnUnansweredAbortCompletesOnAWorker`,
+   `#undeployDuringAnUnansweredAbortCompletesOnAVirtualThread`,
+   `#closingInAVerticleUndeployedWithinTheGraceEndsAtTheGrace`;
+   `S3ClientImplRegistrationTest#aClientCreatedWhileItsVertxClosesIsClosedOnAnEventLoop`,
+   `#aClientCreatedWhileItsVertxClosesIsClosedOnAWorker`,
+   `#aClientCreatedWhileItsVertxClosesIsClosedOnAVirtualThread`,
+   `#aClientCreatedWhileItsVertxClosesIsClosedOnANonVertxThread`;
+   `TransportStubTest#largeBodyOverHttpIsHashedOffTheCallerThreadAndStillCorrect`;
+   `MultipartStubTest#listPartsStopsAfterTheMostPagesTenThousandPartsCanNeed`,
+   `#listUploadsStopsAtTheLimit`, `#listPartsFailsWhenTheMarkerIsMissingOrDoesNotAdvance`,
+   `#listUploadsFailsWhenTheMarkersAreMissingOrDoNotAdvance`.
+9. `TransportStubTest#streamedRequestResetWithBytesQueuedIsClosedByTheIdleTimeout`;
+   `StreamingUploadStubTest#closingTheClientReleasesTheConnectionOfAStalledUpload` (a reset
+   request's connection, closed by the idle timeout). **Gap**, to be closed by a stub test (owner
+   decision, 2026-12-13): a server that never answers, the request cut off by the idle timeout,
+   and the outcome then reported, for a read and for a write that was sent.
+10. The reproducer of #6614, kept outside the repository; the stalled-server tests set a 1 s idle
+    timeout. The bounded queue: read in the sources, not reproduced (owner decision, 2026-12-13).
+11. **Gap**, to be closed after a probe on all four caller kinds (owner decision, 2026-12-13): if
+    every Future completes, a test, and the javadoc's "Don't use a client after its `Vertx` is
+    closed" goes; otherwise a known issue (an exception to R1) with its test.
+12. **Gap**, to be closed by a test (owner decision, 2026-12-13): `close()`, an undeploy and
+    `Vertx.close()` with an object stream open, whose failure is delivered once and whose
+    connection is released.
+
+### R2. Every failure tells the truth
+Every failure tells the truth: not stored, stored or unknown, never confused; distinguishable
+without parsing a message; docs say how to resolve unknown; never "not stored" without proof;
+never a silently different result.
+
+In this library:
+1. An `S3ServiceException` is the server's error response (status, S3 error code, request ids);
+   every other failure is an `S3ClientException`, created only through
+   `S3ClientException.outcomeUnknown` or `outcomeKnown`.
+2. `isOutcomeUnknown()` is `true` only when a request that could change stored state was sent
+   (its whole body handed to the transport) and its result wasn't read, including a `2xx` result
+   over the 4 MiB limit.
+3. It is `false` only with proof that nothing was stored: an argument check, a closed client, a
+   failure before sending or before the whole body was written (its `Content-Length` unmet), a
+   read, or an upload's part or CreateMultipartUpload once the upload is aborted (no completion
+   was sent).
+4. Told apart without parsing a message: the exception's type, `getStatusCode()`,
+   `getErrorCode()` and `isOutcomeUnknown()`.
+5. The docs say how to resolve an unknown outcome: the manual's "Errors" and "Copying objects",
+   the `S3ClientException` and `copyObject` javadoc.
+6. Never a silently different result: a `206` is checked against the request; a `200` to a range
+   is passed on as the whole object, with `statusCode` 200; the range unit is sent in lowercase;
+   an `<Error>` inside a `200` (CompleteMultipartUpload, CopyObject) fails; a body over its limit
+   fails instead of being cut; a listing that can't continue fails; a body cut by a lost connection
+   fails, never ends; a streamed body or file range that reads short resets its request;
+   redirects are never followed; copy arguments a server would ignore are rejected; listed keys
+   are decoded only when the response says they are encoded.
+7. A `502`, `503` or `504` without an S3 error code may come from a proxy or load balancer while
+   the request goes on: after a write, an unknown outcome. The manual's "Errors" and
+   "Copying objects" and the `S3ServiceException` and `copyObject` javadoc say so, and
+   `Examples.handleErrors` reads the object back.
+8. A file changed in place without a length change during `putFile` is uploaded as found, partly
+   old and partly new: a documented limit (owner decision, 2026-12-13), in the `putFile` javadoc
+   and the manual. Checksums, which could detect it, are a topic for `1.1.0`.
+
+Enforced by:
+1. `S3ExceptionTest` (6 tests); `PackagePolicyTest#clientExceptionsComeOnlyFromTheFactories`,
+   with its controls `#clientExceptionGuardPassesCommentsLiteralsAndTheFactories` and
+   `#clientExceptionGuardCatchesASubclass`; `ErrorMapperTest`;
+   `TransportStubTest#errorDocumentBecomesServiceException`,
+   `#proxyHtmlPageBecomesServiceExceptionWithStatus`, `#headBucket404HasStatusButNoErrorCode`,
+   `#malformedSuccessBodyBecomesClientException`.
+2. `TransportStubTest#aConnectionLostAfterSendingLeavesTheOutcomeUnknownForWritesOnly`,
+   `#aStreamedRequestLostOnceItsWholeBodyIsWrittenLeavesTheOutcomeUnknown`,
+   `#streamedRequestIsSentAtItsFinalWrite`,
+   `#aWriteWhoseResultIsOverTheLimitLeavesTheOutcomeUnknown`,
+   `#aStreamedWriteWhoseResultIsOverTheLimitLeavesTheOutcomeUnknown`;
+   `MultipartStubTest#unreadableResultsLeaveTheOutcomeUnknownForWritesOnly`;
+   `StreamingUploadStubTest#aCompletionLostAfterSendingLeavesTheOutcomeUnknown`,
+   `#closingTheClientOnceASinglePutBodyIsWrittenLeavesTheOutcomeUnknown`,
+   `#closingTheClientDuringAnEmptyFilesSentPutLeavesTheOutcomeUnknown`,
+   `#aFileFailingOnceItsSinglePutBodyIsWrittenLeavesTheOutcomeUnknown`; the `CopyObjectStubTest`
+   close, undeploy and lost-connection tests.
+3. `TransportStubTest#aFailureBeforeSendingLeavesTheOutcomeKnown`,
+   `#streamedBodyEndingBeforeItsFirstByteLeavesTheOutcomeKnown`,
+   `#aStreamedRequestLostBeforeItsWholeBodyIsWrittenLeavesTheOutcomeKnown`;
+   `StreamingUploadStubTest#closingTheClientBeforeASinglePutBodyIsWrittenLeavesTheOutcomeKnown`,
+   `#aFileFailingBeforeItsSinglePutBodyIsWrittenLeavesTheOutcomeKnown`,
+   `#aFileFailingWhileItIsHashedLeavesTheOutcomeKnown`,
+   `#aFileFailingWhileAPartIsSentLeavesTheOutcomeKnownAndAborts`,
+   `#aPartLostAfterSendingLeavesTheOutcomeKnownAndAborts`,
+   `#anUploadsCreateLostOrUnreadableLeavesTheOutcomeKnown`; the soak (every expected
+   `S3ClientException` reports `false`).
+4. The tests of 1 to 3 assert the type, status, code and flag, never a message.
+5. Review only: no test reads the docs.
+6. `ObjectRequestsTest` (the `206` and range tests);
+   `TransportStubTest#aRejected206FailsTheReadAndReleasesItsConnection`,
+   `#aRejected206StillArrivingClosesItsConnection`, `#a206ToAReadWithoutARangeIsRejected`,
+   `#a200ToARangeIsPassedOnWithTheWholeObject`,
+   `#getObjectOverTheLimitWithContentLengthFailsBeforeReadingTheBody`,
+   `#xmlResultsOverTheInternalLimitFail`, `#truncatedListWithoutContinuationTokenFails`,
+   `#aConnectionLostWhileReadingStillFailsTheBody`, `#streamedBodyEndingShortResetsTheRequest`,
+   `#redirectsAreNotFollowed`, `#listObjectsSendsASortedEncodedQueryAndDecodesTheResult`;
+   `S3ClientContextTestBase#aRejected206FailsTheStreamOnCallerContext`,
+   `#aRejected206FailsGetObjectOnCallerContext`;
+   `MultipartStubTest#completeErrorInsideA200ResponseFails`;
+   `CopyObjectStubTest#errorInsideA200ResponseFailsAsAServiceException`,
+   `#invalidArgumentsFailWithoutAnyRequest`; `StreamingUploadStubTest#shrinkingFileFailsAndAborts`;
+   `RelayStubTest#aStreamFailingMidBodyClosesTheConnectionOfABodyWithALength`,
+   `#aStreamFailingMidBodyLeavesAChunkedBodyWithoutItsLastChunk`;
+   `S3ClientObjectTestBase#aSuffixRangeOnAnEmptyObject`,
+   `#getObjectOverTheLimitPointsToGetObjectStream`,
+   `#listObjectsDecodesSpecialCharacterKeysAndPrefixes`.
+7. **Gap**, to be closed by a stub test (owner decision, 2026-12-13): a `502`, `503` and `504`
+   without an S3 error code after a write.
+   `TransportStubTest#proxyHtmlPageBecomesServiceExceptionWithStatus` checks the mapping, not the
+   outcome.
+8. Nothing: a documented limit, not a gap (owner decision, 2026-12-13). Over plain HTTP the
+   server checks each range against the SHA-256 it was signed with, so a range changed after it
+   was hashed is rejected (not tested); over HTTPS nothing notices.
+
+### R3. Every message follows its delivery guarantee
+Not applicable: the library delivers no messages.
+
+### R4. Every resource is released
+Every resource is released: connections, streams, file handles, pooled buffers, timers, handlers
+and server-side state the library created (subscriptions, consumers, incomplete multipart
+uploads), on success, every failure path, cancel, close(), undeploy and Vertx.close().
+
+In this library:
+1. Connections: back in the pool or closed after a success, an error, a cancel, a rejected `206`,
+   a body over its limit, `close()`, an undeploy and `Vertx.close()`.
+2. Object streams: consumed or cancelled; a paused stream whose connection closes holds nothing.
+3. The caller's source of `putObject(ReadStream)`: paused before any asynchronous step, paused
+   while a full part waits, left paused and unread when the upload doesn't start.
+4. File handles: every `AsyncFile` that `putFile` opens is closed on every path.
+5. Pooled buffers: none leaked; a streamed part's buffers are dropped once written.
+6. Timers: the close grace is cancelled once the aborts finish.
+7. Handlers: the library's handlers on responses and requests go with them; before a cancel or a
+   reset it sets a no-op exception handler, so nothing is logged.
+8. Handlers the upload sets on the caller's source stay set after the upload ends or fails: a
+   source resumed after a failure drains into the finished upload, which ignores it.
+9. Server-side state: every multipart upload the library creates is completed or aborted, on
+   every failure path, `close()`, an undeploy and `Vertx.close()`. Documented limits: an abort
+   that fails or outlasts the close grace, and a CreateMultipartUpload whose response is lost,
+   leave an upload that `listMultipartUploads` finds.
+10. The client's registration with its owner and its `HttpClient`'s own scope: removed and closed
+    on `close()`, and after a failed creation.
+11. Exceptions, each a recorded known issue: Vert.x issue #6614 (a reset request's connection stays
+    open until an idle timeout) and a full, bounded event-loop task queue (what the client created
+    is never closed).
+
+Enforced by:
+1. `TransportStubTest#cancelReleasesThePooledConnection`,
+   `#aRejected206FailsTheReadAndReleasesItsConnection`,
+   `#aRejected206StillArrivingClosesItsConnection`,
+   `#getObjectOverTheLimitWithTheEndWithheldClosesTheConnection`;
+   `CopyObjectStubTest#copiesReuseOnePooledConnectionAfterSuccessesAndErrors`;
+   `S3ClientObjectTestBase#cancelledStreamReleasesItsConnection`,
+   `#aCancelMidRangeReleasesItsConnection`; `RelayStubTest#aClientDisconnectCancelsTheS3Read`;
+   `StreamingUploadStubTest#closingTheClientReleasesTheConnectionOfAStalledUpload`; the soak (at
+   every checkpoint no request waiting or in flight, no `CLOSE_WAIT` socket, no more sockets than
+   the pools hold; after closing, no socket and no connection).
+2. `TransportStubTest#aPausedObjectStreamLeaksNothingWhenItsConnectionCloses`,
+   `#streamIsHandedOutPausedSoALateConsumerLosesNothing`,
+   `#sendingToAnHttpResponseCancelsTheStreamWhenTheClientDisconnects`.
+3. `StreamingUploadStubTest#invalidArgumentsLeaveTheStreamPausedAndUnread`,
+   `#sourceIsPausedWhileAFullPartWaitsForTheUploadInFlight`,
+   `#sourceFailureBeforeTheFirstPartSendsNothing`.
+4. `StreamingUploadStubTest#smallFileIsOnePutObjectAndEveryHandleIsClosed`,
+   `#failedFileUploadAbortsAndClosesEveryHandle`,
+   `#missingFileOrDirectoryFailsWithoutOpeningOrSending`,
+   `#aFileThatCannotBeOpenedFailsWithoutSending`.
+5. `NettyLeakCheck` on every test class that runs Vert.x
+   (`PackagePolicyTest#testClassesThatRunVertxAreLeakChecked`; control
+   `NettyLeakCheckTest#aBufferLeakedOnPurposeIsReported`); the soak's leak reports;
+   `StreamingUploadMemoryTest` (2 tests).
+6. **Gap**, to be closed by a test through the public API if the timer can be observed there,
+   otherwise recorded as bounded and harmless, with the evidence (owner decision, 2026-12-13).
+7. `TransportStubTest#abandoningABodyOnItsAnnouncedLengthLogsNothing`,
+   `#abandoningABodyAtTheLimitLogsNothing`, `#truncatingAnErrorBodyLogsNothing`,
+   `#cancellingAnObjectStreamLogsNothing`, `#rejectingAResponseLogsNothing`, with the control
+   `#captureSeesVertxLogTheResetOfAResponseWithoutHandlers`.
+8. **Gap**, to be closed by a root fix (owner decision, 2026-12-13): `putObject(ReadStream)` clears
+   the handlers it set on the caller's stream once the upload ends or fails, as Vert.x's pipe does
+   (to be checked in its 5.2.4 source), with a test and a control.
+9. `StreamingUploadStubTest` (every `…Aborts…` test, the undeploy and `Vertx.close()` tests,
+   `#partFailureAbortsAndAFailedAbortIsAttached`,
+   `#anUnansweredAbortHoldsTheCloseForTheGraceAtMost`,
+   `#anUploadsCreateLostOrUnreadableLeavesTheOutcomeKnown`);
+   `S3ClientObjectTestBase#failedStreamedUploadIsAborted`;
+   `S3ClientMultipartTestBase#orphanedUploadIsFoundAndAborted`; the soak (no open multipart upload
+   and no leftover object at any checkpoint).
+10. `S3ClientImplRegistrationTest#explicitCloseUnregistersFromTheVerticleContext`,
+    `#aFailureAfterRegisteringUnregistersTheClient`,
+    `#aFailureAfterRegisteringCompletesAShutdownAlreadyStarted`;
+    `S3ClientCloseHookTest#explicitCloseThenUndeploy`;
+    `ContextSupportTest#onlyTheOwnerClosesAResourceThatRegistersWithTheCurrentContext`,
+    `#createOwnedThrowsWhatCreateThrowsAndClosesTheScope`; the five undeploy and
+    `Vertx.close()` tests of `StreamingUploadStubTest` (the transport, with its scope, is closed).
+11. As R1, case 10.
+
 ## 1.0.0 release gates (owner decision, 2026-11-21)
 **1.0.0 means correct under load and over time**, not just feature-complete. No version is
 published before these gates pass, and the first published version is `1.0.0-RC.1` (no
@@ -92,15 +396,13 @@ published before these gates pass, and the first published version is `1.0.0-RC.
    - the docgen manual;
    - a migration note from `object-storage-client` 0.4.x;
    - a "Running in Kubernetes" README section: memory limits and why large objects must be
-     streamed, pool sizing, closing the client on graceful shutdown, and the presigner's public
-     vs internal endpoint.
+     streamed, pool sizing, closing the client on graceful shutdown, the presigner's public vs
+     internal endpoint, and readiness vs liveness and monitoring hooks (these two since
+     `1.0.0-RC.3`, owner decision, 2026-12-13).
 4. **Netty leak detection at `paranoid` in the test runs, with zero leak reports.**
-5. **Soak test:** a long-running (e.g. 8 h) mixed workload against Silo:
-   - buffered and streamed uploads and downloads;
-   - cancels;
-   - listings;
-   - errors;
-   - presigned URLs.
+5. **Soak test:** a long-running (e.g. 8 h) mixed workload against Silo, covering every public
+   operation (§7 of the rules; owner decision, 2026-12-13), with the weights of `SoakWorkload.Op`
+   (see "Gate 5 — soak").
 
    It asserts flat memory and no leaked connections. It runs on demand, never in regular CI.
    Each release candidate's code gets its own 8-hour run (owner decision, 2026-12-02):
@@ -111,6 +413,16 @@ published before these gates pass, and the first published version is `1.0.0-RC.
    DigitalOcean Spaces is built on (the `Ceph RGW` workflow, or
    `S3_TEST_CEPH=true mvn test -Dtest='S3Client*CephTest,S3Client*CephTlsTest' -Dsurefire.failIfNoSpecifiedTests=false`)
    (owner decision, 2026-11-22).
+
+- **6a. R1–R4 sections with no open gaps:** every case in this plan's "Core principles" is
+  enforced by a test, or recorded as a known issue or a documented limit.
+- **6b. Privacy scan clean:** the report-only scan that §5 of the rules describes finds nothing
+  that names or describes an application using the library or its business.
+- **6c. One independent review pass:** of the changes since the previous release candidate, by a
+  fresh session; its blockers (breaks of R1–R4) are fixed, and the rest is listed for the owner.
+
+Gates 6a to 6c are the gates of §7 of the rules this list lacked, from `1.0.0-RC.3` on (owner
+decisions, 2026-12-13); gates 7 and 8 keep their numbers.
 
 `1.0.0-RC.1` met gates 1 to 6 and was released on 2026-12-03 (see "Phase 6 — release checklist").
 Gate 6 rested on a local run of its code: the workflow hadn't run yet. `1.0.0-RC.2` met gates 1 to
@@ -695,7 +1007,7 @@ Order rationale: options come before the transport, which consumes them (endpoin
 - **Generated converters:** codegen emits `public class XConverter` with package-private methods even with `publicConverter = false`, as in Vert.x core. `PackagePolicyTest` allows exactly that shape. The javadoc config stays unchanged, so the javadoc jar includes their (empty) pages.
 
 ### Phase 2 — findings
-- **Backend difference: key segments.** Silo (like MinIO) rejects keys with empty, `.` or `..` segments (`a//b`, `a/./b`, `a/../b`) with `XMinioInvalidObjectName` / `XMinioInvalidResourceName`. They are valid on AWS. That the signer doesn't normalise paths is therefore unit-tested only (`S3SignatureV4Test`), not checked against Silo. Re-check with an external backend (step 7: `dotSegmentKeys` in the external object suite).
+- **Backend difference: key segments.** Silo (like MinIO) rejects keys with empty, `.` or `..` segments (`a//b`, `a/./b`, `a/../b`) with `XMinioInvalidObjectName` / `XMinioInvalidResourceName`. They are valid on AWS. That the signer doesn't normalize paths is therefore unit-tested only (`S3SignatureV4Test`), not checked against Silo. Re-check with an external backend (step 7: `dotSegmentKeys` in the external object suite).
 - **A client can't be used after its `Vertx` is closed** (step 4). The close hook closes it, but Vert.x can no longer deliver Future callbacks on a closed instance (`RejectedExecutionException: event executor terminated`), and that applies to every Vert.x client. Documented on `S3Client`; tested via the package-private `S3ClientImpl.isClosed()`.
 - **Virtual-hosted-style addressing is unit-tested only** (step 4). It needs a DNS endpoint (`bucket.host`), and `create()` rejects IP/localhost endpoints for it. Verify end to end with the step 7 external profile and `S3_PATH_STYLE=false`.
 - **`encoding-type=url` encodes keys form-style.** A space comes back as `+` (verified against Silo). In step 8, ListObjectsV2 key decoding must treat `+` as a space.
@@ -741,11 +1053,18 @@ Order rationale: options come before the transport, which consumes them (endpoin
   unset S3_ENDPOINT S3_REGION S3_ACCESS_KEY S3_SECRET_KEY
   ```
   Unverified until then: LocationConstraint, UNSIGNED-PAYLOAD on Spaces, virtual-hosted addressing, dot-segment and leading-slash key behavior.
-- **External backend target:** the external profile will run against DigitalOcean Spaces, which is built on Ceph RGW. That covers Ceph-specific behavior, so no Ceph or SeaweedFS container is planned. *(Superseded on 2026-11-22: Ceph RGW became an opt-in container backend; see "Ceph RGW test backend".)*
+- **External backend target:** the external profile will run against DigitalOcean Spaces, which is
+  built on Ceph RGW. That covers Ceph-specific behavior, so no Ceph or SeaweedFS container is
+  planned. *(Superseded on 2026-11-22: Ceph RGW became an opt-in container backend; see
+  "Ceph RGW test backend".)*
 - **Running it:** set `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY` and `S3_SECRET_KEY`, then `mvn test -Dtest='S3Client*ExternalTest' -Dsurefire.failIfNoSpecifiedTests=false`. Optional, test-only `S3_PATH_STYLE=false` runs the same suites with virtual-hosted-style addressing (owner decision; the default stays path-style). No Docker is needed: the external suites don't start containers. A full `mvn verify` with the variables set runs them too.
 - **What the external suites expect:** AWS semantics. Keys with empty, `.` or `..` segments round-trip, and `/x` and `x` are distinct objects. A backend that behaves otherwise fails exactly those tests, naming the server's error. That is how differences are reported.
 - **New finding: Silo strips a leading `/` from keys** (verified): `/x` and `x` are the same object. On AWS they are distinct. The Silo subclasses expect this (`stripsLeadingSlash`).
-- **Plumbing verified against a stand-in:** the external suites were run against a separately started Silo container (pinned tag) through the four variables. Everything passed except the 8 AWS-semantics key tests, which reported Silo's behavior. No `vertx-s3-it-` bucket was left, although tests failed. A partial configuration reports all 19 external tests as skipped. The secret appeared in no log or report.
+- **Plumbing verified against a stand-in:** the external suites were run against a separately
+  started Silo container (pinned tag) through the four variables. Everything passed except the 8
+  AWS-semantics key tests, which reported Silo's behavior. No `vertx-s3-it-` bucket was left,
+  although tests failed. A partial configuration reports all 19 external tests as skipped. The
+  secret appeared in no log or report.
 - **Virtual-hosted-style addressing** is covered by running the profile with `S3_PATH_STYLE=false`. It can't be checked against the local stand-in, because `create()` rejects IP and localhost endpoints for virtual-hosted style; only the configuration parsing is unit-tested (`ExternalBackendTest`).
 
 ### Phase 2 — step 6 decisions and findings (2026-11-20)
@@ -1790,7 +2109,8 @@ part uploads. Design decisions (owner, 2026-11-22):
   as Maven's profile documentation describes) instead of on JDK 11 alone. `actions/setup-java@v6`
   supports `temurin` and major versions such as `17` (its README), and Adoptium lists 11, 17, 21
   and 25 among Temurin's LTS releases (checked 2026-12-12). From this step on, each step's local
-  verification adds JDK 17: `mvn verify` on JDK 25, 21, 17 and 11, and the release dry run.
+  verification adds JDK 17: `mvn verify` on JDK 25, 21, 17 and 11, and the release-profile dry
+  run.
   - Done on 2026-12-12 (after step 4 below): `mvn verify` runs 1195 tests on JDK 17, the same
     per class as on JDK 11, and 1264 on JDK 25 and 21 (205 skipped on each), with no leak report.
     Maven's debug log shows surefire's `excludedGroups` set to `virtual-threads` on JDK 17 and 11
@@ -2047,6 +2367,11 @@ part uploads. Design decisions (owner, 2026-11-22):
     - The default branch: a release merges into `master` by a merge commit or a fast-forward,
       never a squash, and the commit back to `-SNAPSHOT` follows it there (see
       "Phase 6 — release checklist"), where §10 says it moves only at release, by fast-forward.
+  - Two working rules that AGENTS.md held without a record here, which §9 and §10 of the rules
+    also state: docs, javadoc and comments never quote a commit hash, but name a commit by its
+    subject and a release by its tag (owner decision, 2026-12-03); and the working tree receives
+    only the approved diff, with scratch files, downloads, logs, reports and experiment copies kept
+    outside the repository (owner decision, 2026-11-26).
   - For `1.0.0-RC.3` (owner decisions, 2026-12-13):
     - The 8-hour soak runs on the exact release commit; an earlier commit with the same `src`
       no longer counts (see "Phase 6 — release checklist").
@@ -2061,8 +2386,8 @@ part uploads. Design decisions (owner, 2026-11-22):
     library profile, the report removed, every link to it now pointing to the rules or to
     "Vert.x idiom audit (2026-11-21)", and the decisions above recorded.
 - **`1.0.0-RC.3`, order of work** (2026-12-11). Each step is shown to the owner as a diff first,
-  verified with `mvn verify` on JDK 25, 21, 17 and 11 and the release dry run (JDK 17 from the CI
-  change after step 4 on; owner decision, 2026-12-12), and committed by the owner:
+  verified with `mvn verify` on JDK 25, 21, 17 and 11 and the release-profile dry run (JDK 17
+  from the CI change after step 4 on; owner decision, 2026-12-12), and committed by the owner:
   1. This record.
   2. The bump to Vert.x 5.2.4 (see above), with the re-check of every internal API that
      AGENTS.md requires on a bump, the #6614 reproducer run again on 5.2.4 outside the
@@ -2141,7 +2466,17 @@ part uploads. Design decisions (owner, 2026-11-22):
        - A scratch probe (not committed) had shown the same before, and a pipe that stalls: while
          the HTTP client read nothing, the stub stopped at 8.3 MiB of a 64 MiB body, which then
          arrived intact.
-  10. The release commit and its 15-minute validation soak; then the owner's 8-hour soak
+  10. A consistency pass over the docs, the code, the tests and the rules: a findings report
+      first, then the fixes the owner chooses, including this plan's R1–R4 sections and the
+      soak's bucket operations (owner decision, 2026-12-13). The fixes come in three steps, each
+      a diff verified like the others and committed on its own (owner decision, 2026-12-13): the
+      docs with this plan's R1–R4 sections; the tests and fixes that close their gaps; the soak's
+      new operations (a temporary bucket's lifecycle, and object streams consumed through
+      `collect`, `pipeTo` and `pipe`).
+  11. A report-only privacy scan, and one independent review pass of the changes since
+      `1.0.0-RC.2` by a fresh session (owner decision, 2026-12-13).
+  12. The fixes of their blockers (breaks of R1–R4); the rest is listed for the owner.
+  13. The release commit and its 15-minute validation soak; then the owner's 8-hour soak
       (gate 5), the `Ceph RGW` and `Release dry run` workflows on `master`, and the release note
       (see "Phase 6 — release checklist"). The tag, its push and publishing wait for the
       owner's explicit go-ahead.
@@ -2344,8 +2679,9 @@ the concrete steps.
 - [x] For `1.0.0-RC.1`: remove the "being rewritten" WARNING banner from the manual
   (`src/main/asciidoc/index.adoc`) and the "under active development" WARNING from `README.adoc`.
 - [x] Gate 3: a "Running in Kubernetes" section in `README.adoc`: memory limits and why large
-  objects must be streamed, pool sizing, closing the client on graceful shutdown, and the
-  presigner's public vs internal endpoint. Buffer memory is up to about 16 MiB per concurrent
+  objects must be streamed, pool sizing, closing the client on graceful shutdown, the presigner's
+  public vs internal endpoint, and readiness vs liveness and monitoring hooks (added for
+  `1.0.0-RC.3`, owner decision, 2026-12-13). Buffer memory is up to about 16 MiB per concurrent
   `putObject(ReadStream)` upload (two 8 MiB parts): size pod memory for the expected concurrency.
   `putFile` streams file ranges and needs only a few chunks per upload.
 - [x] Gate 3: a migration note from `object-storage-client` 0.4.x: new coordinates and package;
@@ -2356,8 +2692,9 @@ the concrete steps.
      `MAVEN_GPG_PASSPHRASE` must be set. The GPG public key must be on a public key server.
   1. Rename the GitHub repository to `vertx-s3-client`, the name the pom's `url` and `scm` already
      use; GitHub redirects the old name. Point the README's CI badge and links at it.
-  2. Make the release commit: the pom's `version` and the README's dependency snippets become
-     the release version (here `1.0.0-RC.1`).
+  2. Make the release commit: the pom's `version`, the README's dependency snippets and the
+     sentence after them that names the release candidate become the release version (here
+     `1.0.0-RC.1`).
      - The manual takes `${maven.version}` from the pom, and the `User-Agent` version is filtered
        from it at build time.
      - The 8-hour soak (gate 5) runs on this exact commit, and any change after it means a new
@@ -2370,8 +2707,11 @@ the concrete steps.
   5. Tag the release commit `v<version>` and push the tag. CI tests it, checks that the tag is `v`
      followed by the pom's version, then runs `mvn deploy -Prelease` on JDK 11, which signs,
      uploads to the Central Portal and waits for validation.
-     - Nothing is published automatically (`autoPublish` is off): publish the validated deployment
-       in the Central Portal.
+     - Nothing is published automatically (`autoPublish` is off). Inspect the validated deployment
+       in the Central Portal first: every artifact (the jar, its sources and javadoc, the test jar
+       and its sources, the POM), its signature and checksums, and the POM's URLs (`url`, `scm`,
+       licenses); then publish it. A published version can't be changed or removed (§7 of the
+       rules, step 6).
   6. Create a GitHub release from the tag, marked as a pre-release for a release candidate. The
      GitHub releases are the release notes; there is no CHANGELOG (owner decision, 2026-12-03).
   7. Set the pom back to `1.0.0-SNAPSHOT` on a branch; the README keeps the released version.

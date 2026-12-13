@@ -25,7 +25,7 @@ import org.junit.jupiter.params.provider.ValueSource;
  * For each case, the raw request ({@code .req}) is parsed and signed. The canonical request,
  * the string to sign and the Authorization header must match the expected files byte for byte.
  * The suite targets a generic service ({@code service}, no {@code X-Amz-Content-Sha256}). The
- * path-normalisation cases don't apply to S3 and are absent from this suite version; S3
+ * path-normalization cases don't apply to S3 and are absent from this suite version; S3
  * specifics are covered by {@code S3SignatureV4Test} and against Silo.
  */
 class S3SignatureV4TestSuiteTest {

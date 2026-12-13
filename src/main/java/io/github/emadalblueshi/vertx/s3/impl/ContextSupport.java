@@ -46,8 +46,9 @@ final class ContextSupport {
   }
 
   /**
-   * Captures the caller's context. On a non-Vert.x thread this is a new event-loop context,
-   * as with any Vert.x API.
+   * Captures the caller's context. On a non-Vert.x thread this is a new context, as with any
+   * Vert.x API: an event-loop context, or one on the executor an {@code EventExecutorProvider}
+   * supplies for that thread.
    */
   static Caller capture(Vertx vertx) {
     return new Caller((ContextInternal) vertx.getOrCreateContext());

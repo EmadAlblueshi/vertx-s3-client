@@ -97,7 +97,7 @@ abstract class S3ClientMultipartTestBase {
     return "NoSuchUpload";
   }
 
-  /** Whether the server pages ListMultipartUploads (honours max-uploads and the markers), as AWS does. */
+  /** Whether the server pages ListMultipartUploads (honors max-uploads and the markers), as AWS does. */
   protected boolean pagesUploadListings() {
     return true;
   }

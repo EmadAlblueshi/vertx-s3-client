@@ -24,12 +24,12 @@ import io.vertx.core.buffer.Buffer;
  *   whatever StAX provider happens to be on the application's class path (e.g. Woodstox), so the
  *   hardening below behaves the same everywhere.</li>
  *   <li>DTDs and external entities are disabled, external DTD and schema access is blocked, and
- *   any DTD or entity-reference event is rejected outright (defence in depth: with DTDs disabled
+ *   any DTD or entity-reference event is rejected outright (defense in depth: with DTDs disabled
  *   the JDK still reports a bare {@code <!DOCTYPE>} and keeps parsing).</li>
  *   <li>Depth and element-count limits bound memory for hostile responses. The transport also
  *   bounds the body size.</li>
  *   <li>One factory per parse: the JDK factory is not safe to share between threads (it writes an
- *   unsynchronised reader field), and thread-locals don't help on virtual threads.</li>
+ *   unsynchronized reader field), and thread-locals don't help on virtual threads.</li>
  * </ul>
  */
 final class S3Xml {

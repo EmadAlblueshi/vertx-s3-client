@@ -17,9 +17,9 @@ public enum CallerKind {
   VIRTUAL_THREAD(ThreadingModel.VIRTUAL_THREAD),
 
   /**
-   * A plain Java thread with no Vert.x context. There is no caller context to return to, so the
-   * only requirement is that the call completes (without hanging), and that stream handlers stay
-   * on one Vert.x context.
+   * A plain Java thread with no Vert.x context. There is no caller context to return to: the call
+   * must complete (without hanging), its Future on a Vert.x event-loop context (with a default
+   * {@code Vertx}), and its stream handlers must stay on one Vert.x context.
    */
   NON_VERTX_THREAD(null);
 

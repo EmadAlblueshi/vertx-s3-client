@@ -8,7 +8,9 @@ In a file that uses both libraries, refer to one of them by its fully qualified 
 
 == Using the client
 
-Add the dependency to your build. It needs Vert.x 5.2 and Java 11 or later.
+Add the dependency to your build. It needs Vert.x 5.2 and Java 11 or later. It is tested with
+Vert.x 5.2.4 on JDK 11, 17, 21 and 25, against Silo `RELEASE.2026-11-12T00-00-00Z` (a maintained
+MinIO fork) and Ceph RGW `v20.2.5`.
 
 * Maven (in your `pom.xml`):
 
@@ -123,8 +125,11 @@ copying options with their credentials or keys.
 == Contexts and threading
 
 Every asynchronous method captures the caller's Vert.x context and completes its `Future` on
-that context, whether the caller is an event-loop, worker or virtual-thread verticle. A client is
-thread-safe and can be shared between verticles.
+that context, whether the caller is an event-loop, worker or virtual-thread verticle. Called from
+a non-Vert.x thread, it completes on the context `Vertx.getOrCreateContext()` returns there: an
+event-loop context with a default `Vertx`, or a context on the executor an
+`EventExecutorProvider` supplies for that thread. A client is thread-safe and can be shared
+between verticles.
 
 A client created inside a verticle is closed automatically when that verticle is undeployed,
 like a Vert.x `HttpClient`. Otherwise it is closed together with its `Vertx` instance.
@@ -482,10 +487,11 @@ longer than your longest copy (see "Transport options").
 
 If the request was sent but no result could be read (the connection failed, an idle timeout
 expired, the client was closed), the copy fails with an `S3ClientException` whose
-`isOutcomeUnknown()` is `true`: it may or may not have been made. The same holds for a `502`,
-`503` or `504` without an S3 error code, which a proxy or load balancer can answer while the copy
-goes on. Copying again is safe while the source is unchanged: it makes the same copy. To find out
-instead, read the destination with `headObject`.
+`isOutcomeUnknown()` is `true`: it may or may not have been made. A `502`, `503` or `504` without
+an S3 error code, which a proxy or load balancer can answer while the copy goes on, fails with an
+`S3ServiceException` without an error code: treat it as an unknown outcome too. Copying again is
+safe while the source is unchanged: it makes the same copy. To find out instead, read the
+destination with `headObject`.
 An older object may already have been there: compare its `ETag` and `Last-Modified` with their
 values from before the copy, or its `ETag` with the source's. The copy of an object uploaded in one
 request usually has the source's `ETag`; for a multipart source, some servers give the copy a new
@@ -733,6 +739,10 @@ client was closed before the operation started; the failure came before such a r
 cut it off before its whole body was written, which a server can't store; the operation only reads
 (the get, head and list operations); or an upload from a stream or a file failed before its
 PutObject or CompleteMultipartUpload was sent, and its multipart upload, if any, was aborted.
+
+An `S3ServiceException` doesn't always mean that nothing changed: a `502`, `503` or `504` without
+an S3 error code may come from a proxy or load balancer while the request goes on. After a request
+that could change what is stored, treat it as an unknown outcome too.
 
 To resolve an unknown outcome, read the state back before you repeat the request:
 

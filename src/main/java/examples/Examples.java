@@ -447,11 +447,22 @@ public class Examples {
 
   public void handleErrors(S3Client client, Buffer report) {
     client.putObject("my-bucket", "reports/2026/summary.txt", report).onFailure(err -> {
+      boolean mayBeStored;
       if (err instanceof S3ServiceException) {
         S3ServiceException e = (S3ServiceException) err;
         System.out.println("S3 error " + e.getErrorCode() + " (HTTP " + e.getStatusCode()
           + "), request id " + e.getRequestId());
-      } else if (err instanceof S3ClientException && ((S3ClientException) err).isOutcomeUnknown()) {
+        int status = e.getStatusCode();
+        // A 502, 503 or 504 without an S3 error code may come from a proxy while the upload goes on
+        mayBeStored = e.getErrorCode() == null && status >= 502 && status <= 504;
+      } else {
+        mayBeStored = err instanceof S3ClientException
+          && ((S3ClientException) err).isOutcomeUnknown();
+        if (!mayBeStored) {
+          System.out.println("Not stored: " + err.getMessage());
+        }
+      }
+      if (mayBeStored) {
         // The object may have been stored: read it back before uploading again
         client.headObject("my-bucket", "reports/2026/summary.txt").onComplete(head -> {
           if (head.succeeded()) {
@@ -461,8 +472,6 @@ public class Examples {
             System.out.println("No object read back: " + head.cause().getMessage());
           }
         });
-      } else {
-        System.out.println("Not stored: " + err.getMessage());
       }
     });
   }

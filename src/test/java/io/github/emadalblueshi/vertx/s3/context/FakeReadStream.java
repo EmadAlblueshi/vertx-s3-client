@@ -10,7 +10,7 @@ import io.vertx.core.streams.ReadStream;
 
 /**
  * A {@link ReadStream} owned by a context, used to self-test {@link CallerContext}. It is
- * well-behaved by default (emits on its owner context, honours {@code pause}/{@code fetch}); a
+ * well-behaved by default (emits on its owner context, honors {@code pause}/{@code fetch}); a
  * {@link Fault} makes it break one rule.
  */
 final class FakeReadStream<T> implements ReadStream<T> {

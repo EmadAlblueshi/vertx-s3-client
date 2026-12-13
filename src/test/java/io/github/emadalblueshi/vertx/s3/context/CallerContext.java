@@ -35,19 +35,23 @@ import io.vertx.core.streams.WriteStream;
  * instance</strong>. Being on "a" Vert.x thread is not enough.
  * <p>
  * For {@link CallerKind#NON_VERTX_THREAD}, the operation is invoked from a plain Java thread. It
- * must complete within the timeout, and stream handlers must all fire on one Vert.x context.
+ * must complete within the timeout, its Future on a Vert.x event-loop context, and stream
+ * handlers must all fire on one Vert.x context. The harness attaches its listener from that
+ * thread, so it runs on no context unless the Future is bound to one. The event-loop check
+ * covers a default {@code Vertx}, whose {@code getOrCreateContext()} gives a plain thread an
+ * event-loop context; it doesn't cover a {@code Vertx} with an {@code EventExecutorProvider}.
  * <p>
  * Every {@code assert*} method returns a Future that is completed with the operation's outcome
  * when all checks pass, or failed with an {@link AssertionFailedError} on a violation or timeout.
  * Failures of the operation itself are propagated unchanged, so tests can assert on them.
  * Operations must never throw synchronously (a throw counts as a violation).
  * <p>
- * Limitation: if the returned Future is already complete when the harness attaches its listener,
- * the listener runs synchronously on the caller's thread and the check passes. That is correct
- * from the caller's point of view, but a wrong implementation that happens to win this race goes
- * unnoticed. Real operations perform I/O, so they complete after they return. Self-tests that
- * simulate wrong implementations must defer the wrong completion until after the current caller
- * task has finished.
+ * Limitation: for a verticle caller, if the returned Future is already complete when the harness
+ * attaches its listener, the listener runs synchronously on the caller's thread and the check
+ * passes. That is correct from the caller's point of view, but a wrong implementation that happens
+ * to win this race goes unnoticed. Real operations perform I/O, so they complete after they
+ * return. Self-tests that simulate wrong implementations must defer the wrong completion until
+ * after the current caller task has finished.
  * <p>
  * {@link #assertBoundToCallerContext} doesn't depend on timing: once the Future is complete, a
  * listener attached from a plain thread runs on a Vert.x context only if the Future is bound to
@@ -235,7 +239,7 @@ public final class CallerContext {
 
   /**
    * Invokes {@code op} as this caller, then writes {@code items} to the returned
-   * {@link WriteStream} honouring backpressure ({@code writeQueueFull()}, {@code drainHandler})
+   * {@link WriteStream} honoring backpressure ({@code writeQueueFull()}, {@code drainHandler})
    * and finally calls {@code end()}. Checks that the Future returning the stream, every write
    * Future, the {@code drainHandler}, the {@code exceptionHandler} and the {@code end()} Future
    * all run on the caller's context.
@@ -398,10 +402,26 @@ public final class CallerContext {
     /**
      * Rule for the Future returned by the operation. Returns {@code true} if it holds; otherwise
      * fails the check and returns {@code false}. A non-Vert.x caller has no context to return to,
-     * so its Future may complete on any thread.
+     * so its Future must complete on the context {@code Vertx.getOrCreateContext()} returns on its
+     * thread. This check covers a default {@code Vertx}, where that is an event-loop context, and
+     * not a {@code Vertx} with an {@code EventExecutorProvider}.
      */
     boolean verifyFuture(String callback, Context callerCtx) {
-      return kind == CallerKind.NON_VERTX_THREAD || verifyCallerContext(callback, callerCtx);
+      if (kind != CallerKind.NON_VERTX_THREAD) {
+        return verifyCallerContext(callback, callerCtx);
+      }
+      Context actual = Vertx.currentContext();
+      if (actual == null) {
+        violation(callback + " ran on no Vert.x context (thread " + Thread.currentThread().getName()
+          + "), expected an event-loop context: the Future isn't bound to a context");
+        return false;
+      }
+      if (!actual.isEventLoopContext()) {
+        violation(callback + " ran on " + describe(actual) + " (thread " + Thread.currentThread().getName()
+          + "), expected an event-loop context");
+        return false;
+      }
+      return true;
     }
 
     /**

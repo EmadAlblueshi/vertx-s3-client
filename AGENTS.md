@@ -16,8 +16,7 @@ Where this file and the rules disagree, stop and ask the owner.
 - **Packages:** the API in `io.github.emadalblueshi.vertx.s3`, the implementation in
   `io.github.emadalblueshi.vertx.s3.impl`, and the manual's snippets in `examples` (compiled,
   not shipped). The module `io.github.emadalblueshi.vertx.s3` exports only the API package.
-  Maven coordinates: `io.github.emadalblueshi:vertx-s3-client` (see "Coordinates & layout" and
-  "Package layout").
+  Maven coordinates: `io.github.emadalblueshi:vertx-s3-client` (see "Package layout").
 - **Java:** 11, the Vert.x 5 minimum: main and test code compile with `--release 11`. CI runs
   JDK 11, 17, 21 and 25, the virtual-thread tests on 21 and 25 only (see "CI").
 - **Codegen and docgen:** both, as in the official Vert.x clients (see "Tech stack"). Codegen:
@@ -122,23 +121,22 @@ presigned POST, ListBuckets pagination, per-operation timeout settings, a retry 
   owner first.
 - Heavy testing is fine; a large public API is not.
 
-## Core principles (owner decision, 2026-12-04; R1 made precise, owner decision, 2026-12-05)
-Every change is checked against these. A violation is a bug, however old, fixed at its root cause.
-- **R1. Every future completes:** on success, failure, timeout, `close()`, undeploy of the owning
-  verticle, `Vertx.close()`, cancel and connection loss; never left pending, never completed
-  twice. Every wait the library itself starts is bounded by the library; waits on the network are
-  bounded by the connection idle timeout, which the docs require in production; any exception is
-  a recorded known issue.
-- **R2. Every failure tells the truth:** not stored, stored or unknown, never confused;
-  distinguishable without parsing a message; the docs say how to resolve unknown. An
-  `S3ClientException` tells "not stored" from "unknown" with `isOutcomeUnknown()` (since
-  `1.0.0-RC.3`); its javadoc and the manual's "Errors" section say how to resolve an unknown
-  outcome.
-- **R3. Every message follows its delivery guarantee:** not applicable (the library delivers no
-  messages).
-- **R4. Every resource is released:** connections, streams, file handles, buffers, timers and
-  server-side state (multipart uploads), on success, every failure path, cancel, `close()`,
-  undeploy and `Vertx.close()`.
+## Core principles (owner decisions, 2026-12-04, 2026-12-05 and 2026-12-13)
+The rules' core principles, in their words (§1 of the rules); their cases in this library and the
+tests that enforce each are in the plan's "Core principles". Every change is checked against
+these. A violation is a bug, however old, fixed at its root cause.
+- **R1.** Every future completes: on success, failure, timeout, close(), undeploy of the owning
+  verticle, Vertx.close(), cancel and connection loss (incl. reconnect/drain); never pending
+  forever, never completed twice; every wait the library itself starts is bounded by the library;
+  waits on the network are bounded by the connection idle timeout, which the docs require in
+  production; any exception is a recorded known issue.
+- **R2.** Every failure tells the truth: not stored, stored or unknown, never confused;
+  distinguishable without parsing a message; docs say how to resolve unknown; never "not stored"
+  without proof; never a silently different result.
+- **R3.** Not applicable: the library delivers no messages.
+- **R4.** Every resource is released: connections, streams, file handles, pooled buffers, timers,
+  handlers and server-side state the library created (subscriptions, consumers, incomplete
+  multipart uploads), on success, every failure path, cancel, close(), undeploy and Vertx.close().
 - **No workarounds** (owner decision, 2026-12-04): fix the library's own causes. A change that only
   avoids a dependency's bug is not made; the bug becomes a known issue instead, with a reproducer
   kept outside the repository, its upstream status, the mitigation the docs recommend and the
@@ -147,8 +145,7 @@ Every change is checked against these. A violation is a bug, however old, fixed 
   root fix lands, the docs promise nothing untrue.
 
 ## Purpose
-Asynchronous, idiomatic Vert.x 5 client for Amazon S3 and S3-compatible storage
-(e.g. DigitalOcean Spaces; MinIO-compatible servers for local dev and tests).
+See "Purpose" in the library profile.
 
 **Renamed:** formerly `object-storage-client` (`io.github.emadalblueshi.objectstorage.client`);
 the repository is `vertx-s3-client` since `1.0.0-RC.1`. The old API was replaced, not migrated:
@@ -164,13 +161,14 @@ was released on 2026-12-03, and `1.0.0-RC.2` (CopyObject, Vert.x 5.2.3) on 2026-
 `1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
 `S3ClientException.isOutcomeUnknown()`, then `1.0.0` (owner decisions, 2026-12-04 and
 2026-12-11).
-Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API change means a new RC.
+Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, no existing public signature changes
+(§2 of the rules): a new capability is a new method or a trailing `@Nullable` options overload,
+and any addition to the public API means a new RC.
 
 ## Tech stack
 - Maven, single module.
-- **Java:** main and test code both compile with `--release 11` (the Vert.x 5 baseline;
-  `maven.compiler.release` 11, no `testRelease`). The full suite runs on JDK 21 and 25, and
-  without the virtual-thread tests on JDK 11 and 17 (see "CI").
+- **Java:** see the library profile; the pom sets `maven.compiler.release` 11, with no
+  `testRelease`.
 - **Vert.x 5.2.x, pinned to an exact version** in the pom (currently 5.2.4). For `1.0.0-RC.3` it
   is exactly 5.2.4 GA from Maven Central (owner decisions, 2026-12-11 and 2026-12-12): no
   snapshot, CR, milestone, alpha or beta version among the library's dependencies in any scope
@@ -201,19 +199,13 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
 - Tests: JUnit Jupiter **5.14.4** (`junit-bom` imported BEFORE `vertx-dependencies`; don't
   take the JUnit 6 that the Vert.x BOM manages, because it needs Java 17), `vertx-junit5`,
   Testcontainers **2.0.5** (works with Docker 29).
-- Test backend: **Silo** (`docker.io/pgsty/silo`), a maintained MinIO fork with the same S3 API,
-  `MINIO_*` env vars and `/minio/health` routes. Upstream MinIO community edition no longer
-  publishes images.
-- Opt-in second test backend: **Ceph RGW** (`quay.io/ceph/ceph`, pinned to `v20.2.5`), the S3
-  gateway DigitalOcean Spaces is built on. The test-only bootstrap
+- Test backend: **Silo** (its image and tag under "Test servers" in the library profile), a
+  maintained MinIO fork with the same S3 API, `MINIO_*` env vars and `/minio/health` routes.
+  Upstream MinIO community edition no longer publishes images.
+- Opt-in second test backend: **Ceph RGW** (its image and tag under "Test servers" in the library
+  profile), the S3 gateway DigitalOcean Spaces is built on. The test-only bootstrap
   `src/test/resources/ceph/rados-rgw.sh` starts a single-node RADOS cluster (memstore) and one
   radosgw serving HTTP and HTTPS (owner decision, 2026-11-22).
-
-## Coordinates & layout
-- Maven: `io.github.emadalblueshi:vertx-s3-client`
-- Module: `io.github.emadalblueshi.vertx.s3`
-- `examples` — docgen snippets referenced from `src/main/asciidoc`. Compiled, but excluded
-  from the jar, sources and javadoc.
 
 ## Package layout (idiomatic Vert.x; enforced by `PackagePolicyTest`)
 - `io.github.emadalblueshi.vertx.s3` — **public API only**: interfaces, `@DataObject`
@@ -221,6 +213,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   delegates to impl).
 - `io.github.emadalblueshi.vertx.s3.impl` — **all implementation**: client impl, signer,
   transport, XML, context helper. Sub-packages under `impl` only if clearly needed.
+- `examples` — docgen snippets referenced from `src/main/asciidoc`. Compiled, but excluded
+  from the jar, sources and javadoc.
 - `module-info` exports only the API package (unqualified, nothing opened). `impl` is never exported.
 - Impl is hidden on the class path too: every impl class that can be package-private is. No
   public API signature (return, parameter, throws, supertype, type bound, generics) mentions an
@@ -324,8 +318,10 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
    as a `String` directly (see "Presigned URLs").
 2. **Context capture:** every public async method captures the caller's context at call
    time and completes its Future ON THAT CONTEXT, whether the caller is an event loop, a
-   worker, or a virtual-thread verticle. Never use an unbound `Promise.promise()` for a
-   result that crosses an async boundary.
+   worker, or a virtual-thread verticle; called from a non-Vert.x thread, it completes on the
+   context `Vertx.getOrCreateContext()` returns there: an event-loop context with a default
+   `Vertx`, or a context on the executor an `EventExecutorProvider` supplies for that thread.
+   Never use an unbound `Promise.promise()` for a result that crosses an async boundary.
 3. **Context-bound Futures only:** every Future returned by the public API comes from a
    promise bound to the caller's context, captured at call time: `ContextInternal.promise()`
    on the captured context, or a composition (`compose`/`map`/`transform`/`eventually`/
@@ -367,13 +363,13 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   The rule-3 guard lists every internal type it uses (`PackagePolicyTest.ALLOWED_INTERNAL_TYPES`):
   another one fails the guard, and a listed type that is no longer used must be removed.
   Everything else goes through `ContextSupport.Caller` (`bind`, `succeeded`, `failed`,
-  `executeBlocking`, `promise`, `onContext`, `runOnContext`), `ContextSupport.registerResource`
-  (with `ContextSupport.Registration`), `ContextSupport.createOwned` (with `ContextSupport.Owned`)
-  and `ContextSupport.warn`. An explicit `close()` goes through the registration, which
-  unregisters, so a closed client isn't referenced by its context until undeploy. Any other
-  internal API needs explicit approval.
+  `executeBlocking`, `promise`, `onContext`, `runOnContext`, `execute`),
+  `ContextSupport.registerResource` (with `ContextSupport.Registration`),
+  `ContextSupport.createOwned` (with `ContextSupport.Owned`) and `ContextSupport.warn`. An explicit
+  `close()` goes through the registration, which unregisters, so a closed client isn't referenced by
+  its context until undeploy. Any other internal API needs explicit approval.
 - **On every Vert.x version bump, re-verify every internal API usage** before merging: compile,
-  then run the context test suite on all three threading models, `ContextSupportTest`,
+  then run the context suites on all four caller kinds, `ContextSupportTest`,
   `S3ClientImplRegistrationTest`, which fails if a refusal's message no longer names the owner
   that refused, or if a close that starts while a client is being created no longer waits for
   it, and the five undeploy and `Vertx.close()` tests in `StreamingUploadStubTest`, which fail if
@@ -391,6 +387,11 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   20 one-byte messages, and the connection queues the other 4, fewer than 8, so it reads on to
   the close. If either changed, adjust the test so that data is still queued at the close; with
   nothing queued, it would pass without testing anything.
+- **On every Vert.x or Netty bump, also** (§8 of the rules): `mvn clean verify` on JDK 25, 21, 17
+  and 11 (paranoid leak detection, as in every run), the Ceph RGW suites, a 15-minute soak (the
+  8-hour one before a release candidate), and a review of the plan's "Known issues": each one's
+  removal condition is checked against the new version. The README's and the manual's
+  compatibility statements ("Tested with …") then name the new version.
 
 ## No deprecated APIs
 - No deprecated Vert.x or JDK APIs in `src/main` (including `forRemoval` ones). When an API is
@@ -754,14 +755,17 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   creation to a minimum (providers rate-limit it): object tests share one suite bucket, and the
   copy suites a source and a destination bucket, so an External run creates seven buckets (owner
   decision, 2026-12-04); other checks that need extra buckets stay in the Silo subclasses.
-- Every public async operation has a context test: from an **event-loop verticle**, a
-  **worker verticle**, and a **virtual-thread verticle**, assert that
-  `Vertx.currentContext()` inside every callback / Future completion is the same instance as
-  the context captured before the call. Cover failures as well as successes.
-- The harness complements the context-bound-Futures rule (Vert.x rule 3) but can't replace it.
-  Its completion check can't detect timing-dependent violations: if a Future is already complete
-  when the harness attaches its listener, the listener runs synchronously on the caller's thread
-  and the check passes, even if the implementation used a context-less promise. Its binding check
+- Every public async operation has a context test, from an **event-loop verticle**, a **worker
+  verticle**, a **virtual-thread verticle** and a **non-Vert.x thread**: for the three verticles,
+  assert that `Vertx.currentContext()` inside every callback / Future completion is the same
+  instance as the context captured before the call; for the non-Vert.x thread, that every call
+  completes on a Vert.x event-loop context (with the suites' default `Vertx`) and its stream
+  handlers stay on one context. Cover failures as well as successes.
+- The harness complements the context-bound-Futures rule (Vert.x rule 3) but can't replace it. For a
+  verticle caller, its completion check can't detect timing-dependent violations: if a Future is
+  already complete when the harness attaches its listener, the listener runs synchronously on the
+  caller's thread and the check passes, even if the implementation used a context-less promise (for
+  a non-Vert.x thread, the listener then runs on no context, and the check fails). Its binding check
   (`assertBoundToCallerContext`) can, for the one Future it is given: once that is complete, a
   listener attached from a plain thread must run on the context it completed on, which a
   context-less promise never does. The context tests of `collect`, `pipeTo` and `pipe` use it: a
@@ -939,8 +943,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   shared static client state across test classes).
 
 ## CI
-- Test matrix (owner decision, 2026-12-12): `mvn verify` on every LTS from the baseline, JDK 11,
-  17, 21 and 25, with `fail-fast: false`. JDK 21 and 25 run the full suite, including the
+- Test matrix (owner decision, 2026-12-12): `mvn verify` on every LTS from the baseline, the JDKs
+  in the library profile, with `fail-fast: false`. JDK 21 and 25 run the full suite, including the
   virtual-thread tests; on JDK 11 and 17 the `java11` profile excludes them. JDK 11 proves the main
   artifact builds and the rest of the suite passes on the baseline.
 - All four must pass without `-Dapi.version` or other Docker workarounds.
@@ -968,17 +972,20 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   recorded as "owner decision (date)" with library-focused reasons.
 - Docs, javadoc and comments never quote a commit hash (owner decision, 2026-12-03): name a
   commit by its subject, and a release by its tag.
-- Releases are tagged `v<version>` on `master`, e.g. `v1.0.0-RC.1` (owner decision, 2026-12-02).
-  Pushing a `v*` tag makes CI publish the version the pom holds at the tagged commit, so that
-  commit sets the release version; the release job fails if the tag isn't `v` followed by that
-  version (see the plan's release checklist). Only the owner tags.
+- Releases are tagged on `master` as "Versions and tags" in the library profile says (owner
+  decision, 2026-12-02). Pushing a `v*` tag makes CI publish the version the pom holds at the
+  tagged commit, so that commit sets the release version; the release job fails if the tag isn't
+  `v` followed by that version (see the plan's release checklist). Only the owner tags.
 
 ## Do / Don't for AI agents
 **Do**
 - Read this file and the relevant code before editing. Keep changes scoped to the task.
-- Add or adjust tests (including context tests) with every behavior change. Run `mvn verify`.
+- Add or adjust tests (including context tests) with every behavior change. Before a step goes
+  to the owner: `mvn clean verify` on JDK 25, 21, 17 and 11, and the release-profile dry run
+  (`mvn -Prelease -Dgpg.skip -DskipTests clean verify`; §6 of the rules).
 - Prefer deleting dead code over preserving it. There are no compatibility obligations to
-  `object-storage-client`; a public API change means a new RC (see "Releases").
+  `object-storage-client`. Since `1.0.0-RC.1`, no existing public signature changes, and an
+  addition to the public API means a new RC (see "Releases").
 - Ask before adding any dependency, using an `io.vertx.core.internal` API not listed above,
   changing public API shape, or adding a public method or option the scope section doesn't
   cover.
@@ -994,7 +1001,8 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   it work". Fix the design, or add an allowlist entry with a reason, after asking.
 - Don't remove, replace or restructure build, site or doc tooling (docgen, asciidoctor, javadoc,
   publishing) unless a recorded decision requires it or you are explicitly asked.
-- Don't commit, push, tag, or release unless explicitly asked.
+- Don't commit, push, tag, release or file anything upstream (issues, pull requests, comments):
+  the owner does (§10 of the rules).
 - Don't commit secrets, real endpoints, or large binary fixtures. Generate test data at runtime.
 - Don't put anything in the repository working tree but the approved diff (owner decision,
   2026-11-26). Scratch files, downloaded or fetched sources, logs, reports and experiment copies

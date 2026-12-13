@@ -49,7 +49,7 @@ class ErrorMapperTest {
   }
 
   @Test
-  void htmlErrorPageGivesStatusAndSanitisedExcerpt() {
+  void htmlErrorPageGivesStatusAndSanitizedExcerpt() {
     S3ServiceException e = map(502, "Bad Gateway", headers(),
       "<html>\r\n<head><title>502 Bad Gateway</title></head>\n\t<body>nginx</body></html>");
     assertEquals(502, e.getStatusCode());

@@ -88,7 +88,7 @@ class S3SignatureV4PresignTest {
   }
 
   @Test
-  void keyIsEncodedOnceKeepingSlashesWithoutNormalisation() {
+  void keyIsEncodedOnceKeepingSlashesWithoutNormalization() {
     S3SignatureV4.Presigned presigned = signer().presign(
       request("GET", "localhost:9000", "/bucket/مرحبا world+%/./../a b.txt"), 60,
       ACCESS_KEY, SECRET_KEY, null);

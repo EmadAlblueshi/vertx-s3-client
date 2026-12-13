@@ -17,6 +17,9 @@ Formerly `object-storage-client`: see "Migrating from object-storage-client 0.4.
 * Java 11 or later
 * Vert.x 5.2
 
+Tested with Vert.x 5.2.4 on JDK 11, 17, 21 and 25, against Silo `RELEASE.2026-11-12T00-00-00Z` (a
+maintained MinIO fork) and Ceph RGW `v20.2.5`.
+
 == Dependency
 
 Maven:
@@ -101,7 +104,7 @@ S3Client client = S3Client.create(vertx, new S3ClientOptions(config.getJsonObjec
 Buckets are addressed path-style by default (`https://host/bucket/key`), which every S3-compatible
 server supports; `setPathStyleAccess(false)` selects virtual-hosted-style (`https://bucket.host/key`),
 which DigitalOcean Spaces documents. A client created in a verticle is closed when
-the verticle is undeployed; otherwise call `client.close()`.
+the verticle is undeployed; otherwise call `client.close()`, or it is closed with its `Vertx`.
 
 === Buckets
 
@@ -292,6 +295,12 @@ the object and the busier the storage, and nothing is read while an object strea
 slow consumer. A request cut off by the idle timeout fails, and a cut-off copy's outcome is
 unknown.
 
+*Probes.* Keep object storage out of the liveness probe: a restart doesn't fix storage, and it
+aborts the uploads in progress. A readiness probe may check it with `headBucket` on the
+application's bucket, bounded by the probe's own timeout (`Future.timeout`); the request itself
+stays bounded by the idle timeout. On shutdown, fail readiness first, so that no new work arrives
+while the client closes (see "Graceful shutdown").
+
 *Graceful shutdown.* A client created in a verticle is closed when the verticle is undeployed, and
 any other client when its `Vertx` instance is closed, so closing Vert.x on `SIGTERM` closes the
 client. Closing aborts the streamed and file uploads still running (except one already completing)
@@ -309,6 +318,13 @@ to the public one: set `setPublicEndpoint`. The URL's host is signed, so an ingr
 front of the storage must pass the `Host` header through unchanged. Point presigned uploads at the
 storage's origin endpoint, not a CDN: the DigitalOcean Spaces CDN endpoint, for example, accepts
 request bodies of at most 8100 KiB.
+
+*Monitoring.* The client's `HttpClient` reports to Vert.x's metrics SPI like any other: with a
+metrics implementation set on the `Vertx` (`Vertx.builder().withMetrics`), its connections, the
+requests waiting for one and the requests in flight show there (the client's soak test counts them
+this way). The library logs nothing but one warning (see "Logging and secrets"); to watch unknown
+outcomes, count the failures whose `isOutcomeUnknown()` is `true`, and the `502`, `503` and `504`
+without an S3 error code that answer a write.
 
 == Migrating from object-storage-client 0.4.x
 

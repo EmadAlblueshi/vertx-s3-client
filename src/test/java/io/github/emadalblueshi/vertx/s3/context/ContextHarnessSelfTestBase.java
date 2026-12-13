@@ -83,6 +83,8 @@ abstract class ContextHarnessSelfTestBase {
 
   @Test
   void futureCompletedFromForeignThreadThroughOwnerContextPasses(VertxTestContext testContext) {
+    assumeTrue(kind() != CallerKind.NON_VERTX_THREAD,
+      "with no caller task to order it after the listener, the context-less promise may complete first");
     expectValue(caller.assertCompletesOnCallerContext(ctx -> {
       Context owner = owner(ctx);
       Promise<String> promise = Promise.promise();
@@ -93,6 +95,8 @@ abstract class ContextHarnessSelfTestBase {
 
   @Test
   void alreadyCompletedFuturePasses(VertxTestContext testContext) {
+    assumeTrue(kind() != CallerKind.NON_VERTX_THREAD,
+      "a non-Vert.x caller's listener runs on its thread: alreadyCompletedContextLessFutureFailsForANonVertxCaller");
     expectValue(caller.assertCompletesOnCallerContext(ctx -> Future.succeededFuture("ok")), "ok", testContext);
   }
 
@@ -103,7 +107,7 @@ abstract class ContextHarnessSelfTestBase {
 
   @Test
   void operationFailureIsPropagatedUnchanged(VertxTestContext testContext) {
-    caller.assertCompletesOnCallerContext(ctx -> Future.failedFuture(new IllegalStateException("boom")))
+    caller.assertCompletesOnCallerContext(ctx -> asReturned(ctx, Future.failedFuture(new IllegalStateException("boom"))))
       .onComplete(testContext.failing(err -> testContext.verify(() -> {
         assertInstanceOf(IllegalStateException.class, err);
         assertEquals("boom", err.getMessage());
@@ -115,13 +119,13 @@ abstract class ContextHarnessSelfTestBase {
   void wellBehavedReadStreamPasses(VertxTestContext testContext) {
     List<String> items = Arrays.asList("a", "b", "c", "d", "e");
     expectValue(caller.assertReadStreamOnCallerContext(ctx ->
-      Future.succeededFuture(new FakeReadStream<>(owner(ctx), null, FakeReadStream.Fault.NONE, items))), items, testContext);
+      returning(ctx, new FakeReadStream<>(owner(ctx), null, FakeReadStream.Fault.NONE, items))), items, testContext);
   }
 
   @Test
   void emptyReadStreamPasses(VertxTestContext testContext) {
     expectValue(caller.assertReadStreamOnCallerContext(ctx ->
-        Future.succeededFuture(new FakeReadStream<String>(owner(ctx), null, FakeReadStream.Fault.NONE, Collections.emptyList()))),
+        returning(ctx, new FakeReadStream<String>(owner(ctx), null, FakeReadStream.Fault.NONE, Collections.emptyList()))),
       Collections.emptyList(), testContext);
   }
 
@@ -131,7 +135,7 @@ abstract class ContextHarnessSelfTestBase {
     AtomicReference<FakeWriteStream<Integer>> stream = new AtomicReference<>();
     caller.assertWriteStreamOnCallerContext(ctx -> {
       stream.set(new FakeWriteStream<>(owner(ctx), null, FakeWriteStream.Fault.NONE));
-      return Future.succeededFuture(stream.get());
+      return returning(ctx, stream.get());
     }, items).onComplete(testContext.succeeding(v -> testContext.verify(() -> {
       assertEquals(items, stream.get().written());
       assertTrue(stream.get().drains() > 0, "backpressure (drainHandler) was not exercised");
@@ -143,7 +147,8 @@ abstract class ContextHarnessSelfTestBase {
 
   @Test
   void futureCompletedFromPlainThreadFails(VertxTestContext testContext) {
-    assumeTrue(kind() != CallerKind.NON_VERTX_THREAD, "a non-Vert.x caller has no context to return to");
+    assumeTrue(kind() != CallerKind.NON_VERTX_THREAD,
+      "a non-Vert.x caller has no task to complete after: alreadyCompletedContextLessFutureFailsForANonVertxCaller");
     expectViolation(caller.assertCompletesOnCallerContext(ctx -> {
       Promise<String> promise = Promise.promise();
       afterCurrentCallerTask(ctx, () -> plainThread(() -> promise.complete("wrong")));
@@ -153,13 +158,32 @@ abstract class ContextHarnessSelfTestBase {
 
   @Test
   void futureCompletedOnAnotherContextFails(VertxTestContext testContext) {
-    assumeTrue(kind() != CallerKind.NON_VERTX_THREAD, "a non-Vert.x caller has no context to return to");
+    assumeTrue(kind() != CallerKind.NON_VERTX_THREAD,
+      "a non-Vert.x caller takes any event-loop context: futureBoundToAWorkerContextFailsForANonVertxCaller");
     Context other = vertx.getOrCreateContext(); // JUnit thread: a fresh context, never the caller's
     expectViolation(caller.assertCompletesOnCallerContext(ctx -> {
       Promise<String> promise = Promise.promise();
       afterCurrentCallerTask(ctx, () -> other.runOnContext(v -> promise.complete("wrong")));
       return promise.future();
     }), "expected the caller's", testContext);
+  }
+
+  @Test
+  void alreadyCompletedContextLessFutureFailsForANonVertxCaller(VertxTestContext testContext) {
+    assumeTrue(kind() == CallerKind.NON_VERTX_THREAD,
+      "a verticle caller's listener runs on its own context: alreadyCompletedFuturePasses");
+    expectViolation(caller.assertCompletesOnCallerContext(ctx -> Future.succeededFuture("wrong")),
+      "Future completion ran on no Vert.x context", testContext);
+  }
+
+  @Test
+  void futureBoundToAWorkerContextFailsForANonVertxCaller(VertxTestContext testContext) {
+    assumeTrue(kind() == CallerKind.NON_VERTX_THREAD,
+      "a verticle caller expects its own context: futureCompletedOnAnotherContextFails");
+    CallerContext.deploy(vertx, CallerKind.WORKER).onComplete(testContext.succeeding(worker -> {
+      Future<String> checked = caller.assertCompletesOnCallerContext(ctx -> worker.context().executeBlocking(() -> "wrong"));
+      expectViolation(checked.eventually(worker::undeploy), "expected an event-loop context", testContext);
+    }));
   }
 
   @Test
@@ -192,7 +216,7 @@ abstract class ContextHarnessSelfTestBase {
 
   @Test
   void readStreamEmittingFromPlainThreadFails(VertxTestContext testContext) {
-    expectViolation(caller.assertReadStreamOnCallerContext(ctx -> Future.succeededFuture(
+    expectViolation(caller.assertReadStreamOnCallerContext(ctx -> returning(ctx,
       new FakeReadStream<>(owner(ctx), null, FakeReadStream.Fault.EMIT_FROM_PLAIN_THREAD, Arrays.asList("a", "b")))),
       "handler ran", testContext);
   }
@@ -200,14 +224,14 @@ abstract class ContextHarnessSelfTestBase {
   @Test
   void readStreamEndingOnAnotherContextFails(VertxTestContext testContext) {
     Context other = vertx.getOrCreateContext();
-    expectViolation(caller.assertReadStreamOnCallerContext(ctx -> Future.succeededFuture(
+    expectViolation(caller.assertReadStreamOnCallerContext(ctx -> returning(ctx,
       new FakeReadStream<>(owner(ctx), other, FakeReadStream.Fault.END_ON_OTHER_CONTEXT, Arrays.asList("a", "b", "c")))),
       "endHandler ran on", testContext);
   }
 
   @Test
   void readStreamIgnoringPauseFails(VertxTestContext testContext) {
-    expectViolation(caller.assertReadStreamOnCallerContext(ctx -> Future.succeededFuture(
+    expectViolation(caller.assertReadStreamOnCallerContext(ctx -> returning(ctx,
       new FakeReadStream<>(owner(ctx), null, FakeReadStream.Fault.IGNORE_PAUSE, Arrays.asList("a", "b", "c")))),
       "emitted while paused", testContext);
   }
@@ -217,7 +241,7 @@ abstract class ContextHarnessSelfTestBase {
     Context other = vertx.getOrCreateContext();
     List<Integer> items = IntStream.range(0, 10).boxed().collect(Collectors.toList());
     expectViolation(caller.assertWriteStreamOnCallerContext(ctx ->
-      Future.succeededFuture(new FakeWriteStream<>(owner(ctx), other, FakeWriteStream.Fault.DRAIN_ON_OTHER_CONTEXT)), items),
+      returning(ctx, new FakeWriteStream<>(owner(ctx), other, FakeWriteStream.Fault.DRAIN_ON_OTHER_CONTEXT)), items),
       "drainHandler ran on", testContext);
   }
 
@@ -225,11 +249,26 @@ abstract class ContextHarnessSelfTestBase {
   void writeFutureCompletedFromPlainThreadFails(VertxTestContext testContext) {
     List<Integer> items = IntStream.range(0, 4).boxed().collect(Collectors.toList());
     expectViolation(caller.assertWriteStreamOnCallerContext(ctx ->
-      Future.succeededFuture(new FakeWriteStream<>(owner(ctx), null, FakeWriteStream.Fault.WRITE_FUTURE_FROM_PLAIN_THREAD)), items),
+      returning(ctx, new FakeWriteStream<>(owner(ctx), null, FakeWriteStream.Fault.WRITE_FUTURE_FROM_PLAIN_THREAD)), items),
       "write Future ran", testContext);
   }
 
   // --- helpers -------------------------------------------------------------------------------
+
+  /**
+   * The Future a well-behaved operation returns: {@code completed} itself for a verticle caller,
+   * whose listener then runs on the caller's context at once; for a non-Vert.x caller, one bound to
+   * an event-loop context, as the client's are ({@code Vertx.timer} binds its Future to the
+   * calling thread's context, an event-loop context created for a plain thread).
+   */
+  private <T> Future<T> asReturned(Context callerCtx, Future<T> completed) {
+    return callerCtx != null ? completed : vertx.timer(1).compose(v -> completed);
+  }
+
+  /** {@link #asReturned} for a Future that succeeds with {@code value}. */
+  private <T> Future<T> returning(Context callerCtx, T value) {
+    return asReturned(callerCtx, Future.succeededFuture(value));
+  }
 
   /** The context the fakes belong to: the caller's, or a fresh one for a non-Vert.x caller. */
   private Context owner(Context callerCtx) {

@@ -26,7 +26,7 @@ import io.vertx.core.streams.ReadStream;
  * <p>
  * <strong>Consume or cancel it.</strong> Until the stream ends, it holds a pooled HTTP
  * connection. A stream you don't read to the end must be {@linkplain #cancel() cancelled};
- * otherwise the connection is never released.
+ * otherwise it keeps its connection until an idle timeout or the server closes it.
  * <p>
  * To send it as an {@code HttpServerResponse}, pipe it with {@code endOnFailure(false)}, and if
  * the stream fails, cancel the response, so the HTTP client sees the body cut short:
