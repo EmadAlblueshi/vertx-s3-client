@@ -129,6 +129,17 @@ thread-safe and can be shared between verticles.
 A client created inside a verticle is closed automatically when that verticle is undeployed,
 like a Vert.x `HttpClient`. Otherwise it is closed together with its `Vertx` instance.
 
+Known issue (Vert.x 5.2.4 and Netty 4.2.22.Final): Netty's event-loop task queue has no bound
+unless the application sets one with the `io.netty.eventLoop.maxPendingTasks` system property. With
+a bound, while an event loop's queue is full, a `Future` bound to that event loop and completed from
+another thread can't run its listeners there: the thread completing it gets a
+`RejectedExecutionException`, and the listeners never run. That holds for every Vert.x `Future`,
+the client's included. It also affects `S3Client.create` when it runs off the context it captures
+(on a thread that isn't Vert.x's, or on one of another `Vertx`) and the verticle or `Vertx` that
+owns the client starts closing meanwhile: `create` throws that exception, in place of any other it
+would have thrown, the close never completes, and what the client created is never closed. An
+application that leaves the property unset, as by default, isn't affected.
+
 == Buckets
 
 Create a bucket in the client's region:
@@ -273,11 +284,18 @@ behind that you would have to cancel:
 ----
 
 To send it as an HTTP response, set the `Content-Length` from the metadata when the server reports
-it, and use `send`. Cancel the stream when the HTTP client disconnects (the response's close
-handler) and when `send` fails. `send` alone doesn't notice a disconnect: it fails only when a write
-fails, and then Vert.x resumes the stream without a handler, so the rest of the object is
-downloaded for nothing. While no data arrives, it doesn't fail at all and the stream keeps its
-connection:
+it, and pipe the stream to the response. Cancel the stream when the HTTP client disconnects (the
+response's close handler) and when the pipe fails. A pipe doesn't notice a disconnect: it fails only
+when a write fails, and then Vert.x resumes the stream without a handler, so the rest of the object
+is downloaded for nothing. While no data arrives, it doesn't fail at all and the stream keeps its
+connection.
+
+If the stream fails, cancel the response too, instead of ending it: that closes the connection (on
+HTTP/2, it resets the stream), so the HTTP client sees the body cut short. This is why the pipe
+doesn't end the response on a failure (`endOnFailure(false)`). `send(stream)` and `pipeTo` would
+end it, as if the body were complete: with a `Content-Length`, the HTTP client would wait for bytes
+that never come, on a connection kept open for the next request; without one, it would take the
+truncated body for the whole object.
 
 [source,$lang]
 ----
@@ -308,6 +326,71 @@ NOTE: With Mutiny, cancelling the subscription of a `Multi` made from the stream
 `MultiHelper.toMulti`, or `toMulti()` on generated bindings) detaches its handlers and resumes the
 stream instead of cancelling it, so the rest of the object is still downloaded. Call `cancel()` on
 the stream yourself when you cancel the subscription, e.g. in `onCancellation()`.
+
+=== Reads and their connections
+
+How an object stream ends decides what becomes of its pooled connection:
+
+* *Read to the end*: the connection goes back to the pool for the next request, unless the server
+asked to close it.
+* *Cancelled*: if the response is still arriving, `cancel()` closes the connection. If all of it
+has arrived, which can happen before you have read it, the connection is already back in the pool,
+and what you hadn't read is discarded.
+* *Failed*, because the server or the network closed the connection, or a TLS or protocol error
+ended it: the connection is closed.
+* *Cut off by the idle timeout* (see "Transport options"): the connection is closed, and the stream
+fails with an `S3ClientException`.
+* *A rejected `206`* (see "Relaying ranges to HTTP clients"): `getObjectStream` fails with an
+`S3ClientException`, and the response is cancelled, as above.
+
+An error response, such as a `404` or a `416`, fails `getObjectStream` once the client has read its
+error document, and its connection goes back to the pool; an error document over 4 MiB is cut off
+as a cancelled response is. `getObject` cuts off a body larger than `maxBufferedObjectSize` the same
+way. The pool opens a new connection when a request needs one and none is free.
+
+No timeout limits how long a read takes in all: a read of several GiB takes as long as it needs,
+and the idle timeout ends one that stalls (see "Transport options").
+
+=== Relaying ranges to HTTP clients
+
+Media players and download managers send `Range` requests: a player asks for the part it is about
+to play, a download manager resumes where it stopped. A server that serves them objects relays
+each range to S3, and S3's answer back. The stream's metadata gives the status, `Content-Range`,
+`Accept-Ranges` and `Content-Length` to answer with, before any of the body is read:
+
+[source,$lang]
+----
+{@link examples.Examples#relayRange}
+----
+
+* *The range relayed.* `getObjectStream` takes a single byte range, `bytes=first-last`,
+`bytes=first-` or `bytes=-suffixLength`, and fails with an `S3ClientException`, before any request,
+for any other value. The example relays a `Range` of those forms, and sends the whole object for
+any other (several ranges, another unit) and for a range under `If-Range`, a condition the client
+can't send: RFC 9110 lets a server ignore a `Range` header. `getObjectStream` also rejects a range
+whose last byte comes before its first, which RFC 9110 calls invalid and lets a server reject, and
+a suffix of zero bytes, which can't be satisfied and which RFC 9110 asks a server to answer with
+`416`: the example answers both with `416`, before any request.
+* *Status and headers.* A `206` carries the range S3 returned, clamped to the object, and the
+object's size, or `+*+` if the server didn't give it: the example passes them on as
+`Content-Range`. A server may answer a range with `200` and the whole object instead, as RFC 9110
+allows too: the example passes on either status. `Accept-Ranges` is the server's, and
+`Content-Length` is the length of the body.
+* *Backpressure.* The pipe pauses the stream while the response's write queue is full, and resumes
+it once the queue drains, so a slow HTTP client slows the download instead of filling memory. A
+paused stream reads nothing: an HTTP client that stops reading for longer than the idle timeout
+makes the stream fail (see "Transport options").
+* *Disconnects and failures.* As for a whole object (see "Streaming objects of any size"), the
+response's close handler cancels the stream when the HTTP client goes away, and if the stream
+fails, the response is cancelled, not ended, so the HTTP client sees the body cut short.
+* *Errors.* A range that starts at or past the end of the object fails with an
+`S3ServiceException` `InvalidRange` (`416`), which the example answers with `416`, as it answers a
+missing object with `404`. RFC 9110 asks a `416` to give the object's size
+(`+Content-Range: bytes */size+`): the exception doesn't carry it, and the example's own `416`
+comes before any request, so a server that sends it reads the size with `headObject`. Any other
+failure is a `502`, a rejected `206` included: the client checks every `206` against the range S3
+returns for the request, before any of its body is read, and fails `getObjectStream` with an
+`S3ClientException` if it doesn't match, so no misplaced bytes reach the HTTP client.
 
 === Listing objects
 
@@ -642,18 +725,29 @@ an unreadable response, an invalid argument, a closed client) is an `S3ClientExc
 An `S3ClientException` tells whether the change an operation asked for may have been made:
 `isOutcomeUnknown()` is `true` only when a request that could change what is stored was sent, its
 whole body written, and its result wasn't read (the connection failed, an idle timeout expired or
-the client was closed before the response came, or the response was unreadable). It is `false` when
-nothing was stored: an argument check failed, or the client was closed before the operation
-started; the failure came before such a request was sent, or cut it off before its whole body was
-written, which a server can't store; the operation only reads; or an upload from a stream or a file
-failed before its PutObject or CompleteMultipartUpload was sent, and its multipart upload, if any,
-was aborted.
+the client was closed before the response came, or the response was unreadable). Such requests are
+sent by `putObject` and `putFile` (their PutObject or CompleteMultipartUpload), `copyObject`,
+`deleteObject`, `createBucket`, `deleteBucket`, `createMultipartUpload`, `completeMultipartUpload`
+and `abortMultipartUpload`. It is `false` when nothing was stored: an argument check failed, or the
+client was closed before the operation started; the failure came before such a request was sent, or
+cut it off before its whole body was written, which a server can't store; the operation only reads
+(the get, head and list operations); or an upload from a stream or a file failed before its
+PutObject or CompleteMultipartUpload was sent, and its multipart upload, if any, was aborted.
 
-To resolve an unknown outcome, read the state back before you repeat the request: an object with
-`headObject` or `listObjects`, comparing its `ETag` and `Last-Modified` with what you expect, as
-an older object may already have been there; a bucket with `headBucket`; a multipart upload with
-`listMultipartUploads`. Never repeat a request that isn't idempotent without reading back first: a
-repeated `createMultipartUpload` creates a second upload.
+To resolve an unknown outcome, read the state back before you repeat the request:
+
+* After `putObject`, `putFile`, `copyObject` or `completeMultipartUpload`, read the object with
+`headObject` or `listObjects`, and compare its `ETag` and `Last-Modified` with what you expect: an
+older object may already have been there. For a copy, see also "Copying objects".
+* After `deleteObject`, `headObject` fails with `404` once the object is gone. Deleting again is
+safe: deleting a key that doesn't exist succeeds.
+* After `createBucket` or `deleteBucket`, `headBucket` tells whether the bucket exists.
+* After `createMultipartUpload` or `abortMultipartUpload`, `listMultipartUploads` lists the uploads
+still open, with their keys, upload ids and when they were initiated. Aborting again is safe: for
+an upload already gone, treat `404` `NoSuchUpload` as done (see "Giving up and cleaning up").
+
+Never repeat a request that isn't idempotent without reading back first: a repeated
+`createMultipartUpload` creates a second upload. The example reads an uploaded object back:
 
 [source,$lang]
 ----

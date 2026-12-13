@@ -241,7 +241,7 @@ abstract class ContextHarnessSelfTestBase {
    * is, after the harness has attached its listener to the returned Future. Contexts run their
    * tasks one at a time, so this is deterministic. Without it, a wrong completion could win the
    * race and complete the Future before the listener is attached. The listener would then run
-   * synchronously on the caller's thread, which is indistinguishable from correct behaviour.
+   * synchronously on the caller's thread, which is indistinguishable from correct behavior.
    */
   private static void afterCurrentCallerTask(Context callerCtx, Runnable action) {
     callerCtx.runOnContext(v -> action.run());

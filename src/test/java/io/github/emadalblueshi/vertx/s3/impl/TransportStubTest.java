@@ -303,7 +303,7 @@ class TransportStubTest {
 
   @Test
   void defaultPortIsOmittedFromTheAuthority() {
-    // Pins the Vert.x behaviour the transport relies on for default ports (the signer omits them too).
+    // Pins the Vert.x behavior the transport relies on for default ports (the signer omits them too).
     assertEquals("s3.example.com", HostAndPort.authority("s3.example.com", -1).toString());
     assertEquals(S3SignatureV4.hostHeader("s3.example.com", -1, true), HostAndPort.authority("s3.example.com", -1).toString());
   }

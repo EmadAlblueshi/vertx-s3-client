@@ -11,7 +11,7 @@ import io.vertx.junit5.Timeout;
 /**
  * The multipart suite against the opt-in external backend (see {@link ExternalBackend}); skipped
  * unless it is configured. Creates exactly one bucket and uploads about 35 MB in all. It expects
- * AWS behaviour: a ListMultipartUploads prefix matches the start of keys, and aborting an upload
+ * AWS behavior: a ListMultipartUploads prefix matches the start of keys, and aborting an upload
  * that no longer exists fails with 404 NoSuchUpload.
  */
 @EnabledIf(value = "configured", disabledReason = ExternalBackend.DISABLED_REASON)

@@ -446,6 +446,20 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   The library doesn't work around it (owner decision, 2026-12-04: no workarounds): the docs
   require an idle timeout in production, and the tests of this case set one. Remove this entry
   and the docs' notes once a Vert.x release fixes it (see "Known issues" in the plan).
+- **Known issue: a full, bounded event-loop task queue loses completions from other threads**
+  (Vert.x 5.2.4 and Netty 4.2.22.Final; owner decisions, 2026-12-12 and 2026-12-13). Netty's
+  event-loop task queue is unbounded unless the application bounds it with the
+  `io.netty.eventLoop.maxPendingTasks` system property. With a bound, while the queue is full,
+  completing a context-bound promise from another thread throws `RejectedExecutionException` in
+  that thread, and the promise's listeners never run. That holds for every Future completed across
+  threads, the client's included. In `S3Client.create`, called off the context it captures while
+  its owner starts closing, `create` throws that exception, the owner's close never completes, and
+  what the client created is never closed. Not a bug upstream: Netty's documented behavior under a
+  bound the application chooses, so there is no reproducer and no upstream report. The library
+  doesn't work around it (owner decision, 2026-12-12: no workarounds): the manual notes it under
+  "Contexts and threading", where an application that leaves the property unset isn't affected.
+  No removal condition while the library completes context-bound promises across threads (see
+  "Known issues" in the plan).
 - Large objects are never buffered in memory. `getObject` (Buffer) is for small objects only and
   is size-capped: it fails with an `S3ClientException` pointing to `getObjectStream` instead of
   buffering a body over the cap. `getObjectStream` streams the body with backpressure.
@@ -476,7 +490,12 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   consume. That includes a failed `pipeTo` and, for an `HttpServerResponse`, the response's close
   handler: `send(stream)` doesn't notice a disconnected HTTP client until a write fails (Vert.x's
   pipe doesn't watch the destination), and on a write failure Vert.x resumes the stream and drains
-  the object. `ReadStream`'s `pipeTo`, `collect` and `pipe` build their Futures on context-less
+  the object. Docs and examples that send an object stream as an HTTP response pipe it with
+  `endOnFailure(false)`, and cancel the response if the stream fails (owner decision, 2026-12-13):
+  `send(stream)` and `pipeTo` end their destination when the stream fails, so an HTTP client would
+  wait for the rest of a `Content-Length`, or take a chunked, truncated body for the whole object.
+  `RelayStubTest` runs the manual's examples (see "Testing rules").
+  `ReadStream`'s `pipeTo`, `collect` and `pipe` build their Futures on context-less
   promises, so a pipe's would complete wherever its destination completes `end()`:
   `ObjectStreamImpl` overrides all three (the pipe's `to` through a wrapper) and binds their
   Futures to the context that calls them, as `cancel()`'s is. A terminal failure that finds no
@@ -725,6 +744,24 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
     overrides through a presigned GET URL, which signs only `host`: the server answers the range,
     so it got the header, and the signature verifies. Their failure messages for ranges quote no
     URL and no error body, either of which may echo the backend's configuration.
+- Relaying an object stream as an HTTP response (owner decision, 2026-12-13): `RelayStubTest` runs
+  the manual's two examples, `Examples.getObjectStreamToHttpResponse` and `Examples.relayRange`,
+  between a stub S3 server, reached through an `S3Client` with one pooled connection, and an HTTP
+  client on a plain socket, which sees exactly what they send:
+  - A `206` is relayed with its `Content-Range` (`/*` included), `Accept-Ranges`,
+    `Content-Length` and body, and a `200` to a range as `200`. No `Range`, several ranges,
+    another unit and a range under `If-Range` get the whole object, with no `Range` sent to S3.
+  - A `416` and a `404` are passed on, and a rejected `206` is answered `502`. A range whose last
+    byte comes before its first, or a suffix of zero bytes, is answered `416` with no request: one
+    made for it would reach the stub before the next range's.
+  - When the S3 connection closes mid-body, the relay closes the HTTP client's connection and
+    sends nothing more: with a `Content-Length`, a second request on that connection gets no
+    answer, and a chunked body never gets its last chunk, so the body never looks complete. With
+    `send(stream)` in place of the pipe, these tests fail (checked 2026-12-13).
+  - An HTTP client that disconnects mid-body, once it has read everything the stub sent, closes
+    the S3 connection. With no write left to fail, only the response's close handler notices the
+    disconnect: without it, these tests fail (checked 2026-12-13), while a client that disconnects
+    with data still flowing would let them pass.
 - Streamed-upload memory (`StreamingUploadMemoryTest`, owner decision, 2026-12-02) is tested
   against a plain-HTTP stub on its own `Vertx` that checks every body against its signed hash:
   - The uploading event loop allocates less than one byte per byte streamed: 24 MiB in 64 KiB

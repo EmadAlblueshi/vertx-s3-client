@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collector;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -179,7 +181,12 @@ public class Examples {
       // If the HTTP client goes away, cancel the stream: otherwise it keeps its S3 connection,
       // and Vert.x may download the rest of the object for nothing (cancel is a no-op once done)
       response.closeHandler(v -> stream.cancel());
-      response.send(stream).onFailure(err -> stream.cancel());
+      // If the stream fails, cancel the response instead of ending it, so the HTTP client sees the
+      // body cut short: send(stream) and pipeTo would end it, as if the body were complete
+      stream.pipe().endOnFailure(false).to(response).onFailure(err -> {
+        stream.cancel();
+        response.cancel();
+      });
     });
   }
 
@@ -197,6 +204,69 @@ public class Examples {
       } else {
         stream.handler(chunk -> System.out.println(chunk.length() + " bytes")).resume();
       }
+    });
+  }
+
+  public void relayRange(S3Client client, HttpServerRequest request) {
+    HttpServerResponse response = request.response();
+    String range = request.getHeader("Range");
+    // A real server makes the Pattern a constant; the example builds it here to show it
+    Matcher byteRange = Pattern.compile("(?i)bytes=(?:(\\d{1,18})-(\\d{0,18})|-(\\d{1,18}))")
+      .matcher(range != null ? range : "");
+    // One byte range is relayed; any other Range (several ranges, another unit), or one under
+    // If-Range, a condition S3Client can't send, gets the whole object, as RFC 9110 allows
+    boolean ranged = byteRange.matches() && request.getHeader("If-Range") == null;
+    if (ranged) {
+      String first = byteRange.group(1);
+      String last = byteRange.group(2);
+      String suffix = byteRange.group(3);
+      // A last byte before the first makes the range invalid, and a suffix of zero bytes can't be
+      // satisfied: answer either with 416 before any request (getObjectStream rejects both)
+      boolean invalid = first != null && !last.isEmpty()
+        && Long.parseLong(last) < Long.parseLong(first);
+      boolean unsatisfiable = suffix != null && Long.parseLong(suffix) == 0;
+      if (invalid || unsatisfiable) {
+        response.setStatusCode(416).end();
+        return;
+      }
+    }
+    Future<S3ObjectStream> download = ranged
+      ? client.getObjectStream("my-bucket", "videos/big.mp4", range)
+      : client.getObjectStream("my-bucket", "videos/big.mp4");
+    download.onComplete(ar -> {
+      if (ar.failed()) {
+        int status = ar.cause() instanceof S3ServiceException
+          ? ((S3ServiceException) ar.cause()).getStatusCode() : 0;
+        // 404 (no such key) and 416 (a range past the end) are passed on; any other failure,
+        // a rejected 206 included, is a 502
+        response.setStatusCode(status == 404 || status == 416 ? status : 502).end();
+        return;
+      }
+      S3ObjectStream stream = ar.result();
+      S3ObjectMetadata metadata = stream.metadata();
+      // 206 with the range, or 200 with the whole object, which a server may send for a range
+      response.setStatusCode(metadata.getStatusCode());
+      if (metadata.getStatusCode() == 206) {
+        String size = metadata.getObjectSize() >= 0 ? Long.toString(metadata.getObjectSize()) : "*";
+        response.putHeader("Content-Range",
+          "bytes " + metadata.getRangeStart() + "-" + metadata.getRangeEnd() + "/" + size);
+      }
+      if (metadata.getAcceptRanges() != null) {
+        response.putHeader("Accept-Ranges", metadata.getAcceptRanges());
+      }
+      if (metadata.getContentLength() >= 0) {
+        response.putHeader("Content-Length", Long.toString(metadata.getContentLength()));
+      }
+      if (metadata.getContentType() != null) {
+        response.putHeader("Content-Type", metadata.getContentType());
+      }
+      response.closeHandler(v -> stream.cancel());
+      // The pipe pauses the stream while the response's write queue is full, and resumes it once
+      // the queue drains
+      stream.pipe().endOnFailure(false).to(response).onFailure(err -> {
+        stream.cancel();
+        response.cancel();
+      });
     });
   }
 

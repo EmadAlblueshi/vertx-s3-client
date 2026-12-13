@@ -39,6 +39,39 @@ implementation 'io.github.emadalblueshi:vertx-s3-client:1.0.0-RC.2'
 
 `1.0.0-RC.2` is the second release candidate for `1.0.0`.
 
+== What changed in 1.0.0-RC.3
+
+For users of `1.0.0-RC.2`:
+
+* *Range metadata:* `S3ObjectMetadata` has five new properties, `statusCode`, `rangeStart`,
+`rangeEnd`, `objectSize` and `acceptRanges`. `getObjectStream` sets all five from the response's
+status and headers, before any of the body is read; `headObject` sets `acceptRanges`. Every `206`
+is checked against the range requested, and one that doesn't match fails the read with an
+`S3ClientException`. The manual shows how to relay a `Range` request to an HTTP response, and which
+reads keep their connection.
+* *`S3ClientException.isOutcomeUnknown()`* tells a failure whose outcome is unknown from one that
+stored nothing: it is `true` only when a request that could change what is stored was sent and its
+result wasn't read. Before repeating such a request, read the state back, as the manual's "Errors"
+section shows. `S3ClientException.outcomeUnknown` and `outcomeKnown` create an exception of either
+kind; the constructor leaves the outcome unknown.
+* *Vert.x 5.2.4* (Netty 4.2.22.Final) instead of 5.2.3. If your build sets the Vert.x version, for
+example by importing the Vert.x BOM, set it to 5.2.4: the next fix comes with it.
+* *Fixed: a paused object stream's read-ahead leaked.* With `1.0.0-RC.1` and `1.0.0-RC.2`, on
+Vert.x 5.2.3, when an idle timeout, the server or the network closed the connection of a paused
+`S3ObjectStream`, the pooled buffers Vert.x had already read for it were never released. The cause
+was in Vert.x (https://github.com/eclipse-vertx/vert.x/issues/6589[issue #6589]), fixed in 5.2.4.
+* *Fixed: `cancel()` delivered the cancellation from inside itself.* With `1.0.0-RC.1` and
+`1.0.0-RC.2`, an object stream cancelled on an event loop while its response was still arriving
+passed the cancellation to its exception handler before `cancel()` returned. The handler now
+receives it on the stream's context, after `cancel()` returns, on every kind of context.
+* *`S3Client.create` once its owner is closing:* it throws `IllegalStateException`, with nothing
+created, if the verticle creating the client is already undeployed, or if the client is created
+outside the verticles of a `Vertx` that has started closing. On a closed `Vertx`, it used to throw
+Vert.x's `RejectedExecutionException`.
+* *Memory headroom:* "Running in Kubernetes" now asks for at least 768 MiB between the heap's
+maximum and the container's limit, where it asked for 512 MiB, from the peak measured in
+`1.0.0-RC.2`'s soak test.
+
 == Quick start
 
 === Creating a client
@@ -129,8 +162,9 @@ only a few chunks.
 === Streaming an object to an HTTP response
 
 `getObjectStream` streams an object of any size with backpressure. The stream must be read to the
-end or cancelled; cancel it when the HTTP client goes away or the send fails, so its S3 connection
-is released:
+end or cancelled; cancel it when the HTTP client goes away or the pipe fails, so its S3 connection
+is released. If the stream fails, cancel the response too, rather than end it, so the HTTP client
+sees the body cut short instead of a complete response:
 
 [source,java]
 ----
@@ -147,9 +181,15 @@ client.getObjectStream("my-bucket", "videos/big.mp4").onComplete(ar -> {
     response.putHeader("Content-Length", Long.toString(stream.metadata().getContentLength()));
   }
   response.closeHandler(v -> stream.cancel());
-  response.send(stream).onFailure(err -> stream.cancel());
+  stream.pipe().endOnFailure(false).to(response).onFailure(err -> {
+    stream.cancel();
+    response.cancel();
+  });
 });
 ----
+
+To relay `Range` requests from media players and download managers, see "Relaying ranges to HTTP
+clients" in the manual.
 
 === Presigned URLs
 
@@ -223,13 +263,19 @@ sent, copying only runs of chunks under 4 KiB: up to about 16 MiB (two 8 MiB par
 need up to about 800 MiB. `putFile` streams each part from its file range and needs only a few
 chunks, whatever the file's size.
 * The JVM needs memory beyond the heap: metaspace, compiled code, GC data, thread stacks, Netty's
-pooled direct buffers, and the C library's allocator, which keeps memory the JVM has freed.
-Netty's buffers are a small part of it: in the client's 8-hour soak test of `1.0.0-RC.1` (eight
-transfers at a time, `-Xmx512m`, 20 CPUs, with a flight recording) they took 27 to 57 MiB, while
-the process peaked at 896 MiB resident; an earlier 30-minute run as a 2-CPU JVM peaked at 886 MiB.
-Leave at least 512 MiB between the heap's maximum and the container's limit, e.g. `-Xmx512m` (or
-`-XX:MaxRAMPercentage=40`) with a 1.25 GiB limit, and check your service's resident memory under
-load. `-XX:MaxDirectMemorySize` caps only Netty's buffers.
+pooled direct buffers, and the C library's allocator, which keeps memory the JVM has freed. Size
+the container's limit from the process's measured peak, not from the heap alone. In the client's
+8-hour soak test of `1.0.0-RC.2` (eight transfers at a time, `-Xmx512m`, 20 CPUs, with a flight
+recording), resident memory reached a high-water mark of 1,013 MiB, as the kernel counts it
+(`VmHWM` in `/proc/<pid>/status`), while the test forced two full garbage collections: 501 MiB
+above the heap's maximum. Netty's buffers took 27 to 57 MiB during the run, and samples taken
+every second peaked at 930 MiB, so short peaks are easy to miss. With the 512 MiB this README asked
+for until then, the process would have had 11 MiB to spare. Leave at least 768 MiB between the
+heap's maximum and the container's limit, about one and a half times what the soak used above its
+heap, e.g. `-Xmx512m` (or `-XX:MaxRAMPercentage=40`) with a 1.25 GiB limit. Then measure your own
+service's high-water mark under load the same way, and keep a margin above it: your code and data
+come on top. The 8-hour soak test of `1.0.0-RC.3` re-checks these figures before its release.
+`-XX:MaxDirectMemorySize` caps only Netty's buffers.
 
 *Connection pool.* A request holds a pooled connection while it runs, an object stream until it is
 read to the end or cancelled, and `putFile` two at a time. Vert.x pools 5 connections per host by
@@ -304,8 +350,9 @@ URLs and the multipart upload API.
 
 The link:src/main/asciidoc/index.adoc[manual] covers everything else: contexts and threading,
 addressing styles, transport options, idle timeouts and credentials, file and stream uploads,
-ranges and cancellation, listing pages, copies, the presigned upload flow, multipart uploads (part
-sizes, resuming, cleanup), errors and logging. Its code snippets are in
+ranges and cancellation, which reads keep their connection, relaying ranges to HTTP clients,
+listing pages, copies, the presigned upload flow, multipart uploads (part sizes, resuming,
+cleanup), errors (and how to resolve an unknown outcome) and logging. Its code snippets are in
 link:src/main/java/examples/Examples.java[`Examples.java`]. To build it as HTML
 (`target/docs/vertx-s3-client/java/index.html`), with the javadoc (`target/docs/apidocs`):
 

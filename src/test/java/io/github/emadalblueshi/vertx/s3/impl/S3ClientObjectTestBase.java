@@ -178,8 +178,8 @@ abstract class S3ClientObjectTestBase {
   }
 
   /**
-   * Keys with empty, {@code .} or {@code ..} segments. The client never normalises them (the
-   * signer signs the path as sent); whether the server stores them is backend behaviour.
+   * Keys with empty, {@code .} or {@code ..} segments. The client never normalizes them (the
+   * signer signs the path as sent); whether the server stores them is backend behavior.
    */
   @ParameterizedTest
   @ValueSource(strings = {"a//b", "a/./b", "a/../b", "./a", "../a", "a/.", "a/.."})

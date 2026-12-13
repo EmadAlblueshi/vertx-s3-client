@@ -14,7 +14,7 @@ import io.vertx.core.streams.ReadStream;
  * <p>
  * The stream is handed out <strong>paused</strong>: no data flows until you set a handler and
  * call {@link #resume()} or {@link #fetch(long)}, or consume it with {@code pipeTo} (e.g. to an
- * {@code AsyncFile} or an {@code HttpServerResponse}) or {@code collect}, which resume it. Its
+ * {@code AsyncFile}), a {@linkplain #pipe() pipe} or {@code collect}, which resume it. Its
  * handlers run on the context that called {@code getObjectStream}. The Futures of
  * {@code pipeTo}, {@code collect} and a {@linkplain #pipe() pipe}'s {@code to} complete on the
  * context that calls them, as {@link #cancel()}'s does, even when the destination belongs to
@@ -27,6 +27,11 @@ import io.vertx.core.streams.ReadStream;
  * <strong>Consume or cancel it.</strong> Until the stream ends, it holds a pooled HTTP
  * connection. A stream you don't read to the end must be {@linkplain #cancel() cancelled};
  * otherwise the connection is never released.
+ * <p>
+ * To send it as an {@code HttpServerResponse}, pipe it with {@code endOnFailure(false)}, and if
+ * the stream fails, cancel the response, so the HTTP client sees the body cut short:
+ * {@code pipeTo} and the response's {@code send} end the response when the stream fails, as if
+ * the body were complete.
  */
 @VertxGen
 public interface S3ObjectStream extends ReadStream<Buffer> {
@@ -38,8 +43,9 @@ public interface S3ObjectStream extends ReadStream<Buffer> {
   /**
    * Stops the download and releases its connection, closing it (not reused) if the response is
    * still arriving. Idempotent, and a no-op once the stream has ended. If the stream hadn't ended
-   * or failed, its exception handler (the next one set, if none is set yet) then receives an
-   * {@link S3ClientException} saying it was cancelled, so a pipe fails instead of hanging, even one
+   * or failed, the cancellation is an {@link S3ClientException} saying it was cancelled: the
+   * stream's exception handler (the next one set, if none is set yet) then receives it on the
+   * stream's context, after {@code cancel()} returns, so a pipe fails instead of hanging, even one
    * started after the cancellation; no data or end event follows.
    *
    * @return a future completed on the caller's context once the cancellation is done; it never

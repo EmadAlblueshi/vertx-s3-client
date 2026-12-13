@@ -739,11 +739,11 @@ Order rationale: options come before the transport, which consumes them (endpoin
   unset S3_ENDPOINT S3_REGION S3_ACCESS_KEY S3_SECRET_KEY
   ```
   Unverified until then: LocationConstraint, UNSIGNED-PAYLOAD on Spaces, virtual-hosted addressing, dot-segment and leading-slash key behavior.
-- **External backend target:** the external profile will run against DigitalOcean Spaces, which is built on Ceph RGW. That covers Ceph-specific behaviour, so no Ceph or SeaweedFS container is planned. *(Superseded on 2026-11-22: Ceph RGW became an opt-in container backend; see "Ceph RGW test backend".)*
+- **External backend target:** the external profile will run against DigitalOcean Spaces, which is built on Ceph RGW. That covers Ceph-specific behavior, so no Ceph or SeaweedFS container is planned. *(Superseded on 2026-11-22: Ceph RGW became an opt-in container backend; see "Ceph RGW test backend".)*
 - **Running it:** set `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY` and `S3_SECRET_KEY`, then `mvn test -Dtest='S3Client*ExternalTest' -Dsurefire.failIfNoSpecifiedTests=false`. Optional, test-only `S3_PATH_STYLE=false` runs the same suites with virtual-hosted-style addressing (owner decision; the default stays path-style). No Docker is needed: the external suites don't start containers. A full `mvn verify` with the variables set runs them too.
 - **What the external suites expect:** AWS semantics. Keys with empty, `.` or `..` segments round-trip, and `/x` and `x` are distinct objects. A backend that behaves otherwise fails exactly those tests, naming the server's error. That is how differences are reported.
 - **New finding: Silo strips a leading `/` from keys** (verified): `/x` and `x` are the same object. On AWS they are distinct. The Silo subclasses expect this (`stripsLeadingSlash`).
-- **Plumbing verified against a stand-in:** the external suites were run against a separately started Silo container (pinned tag) through the four variables. Everything passed except the 8 AWS-semantics key tests, which reported Silo's behaviour. No `vertx-s3-it-` bucket was left, although tests failed. A partial configuration reports all 19 external tests as skipped. The secret appeared in no log or report.
+- **Plumbing verified against a stand-in:** the external suites were run against a separately started Silo container (pinned tag) through the four variables. Everything passed except the 8 AWS-semantics key tests, which reported Silo's behavior. No `vertx-s3-it-` bucket was left, although tests failed. A partial configuration reports all 19 external tests as skipped. The secret appeared in no log or report.
 - **Virtual-hosted-style addressing** is covered by running the profile with `S3_PATH_STYLE=false`. It can't be checked against the local stand-in, because `create()` rejects IP and localhost endpoints for virtual-hosted style; only the configuration parsing is unit-tested (`ExternalBackendTest`).
 
 ### Phase 2 — step 6 decisions and findings (2026-11-20)
@@ -833,7 +833,7 @@ Done in a separate **BREAKING** commit between steps 5 and 6, which revised deci
   The AWS SDK section is a NOTE. The file example opens the file first. The HTTP example sets
   `Content-Length`, uses `send`, and cancels on the response's close handler and on a failed
   `send`. Correction to the audit: `send` alone doesn't notice a disconnect (see the report). A
-  stub test proves the pattern. The Mutiny cancellation behaviour is a NOTE. The WARNING banner
+  stub test proves the pattern. The Mutiny cancellation behavior is a NOTE. The WARNING banner
   stayed until `1.0.0-RC.1` (removed with gate 3).
 - **A4 recorded** in "Phase 3 — presigner API": `String` URLs, `long` + `TimeUnit` expiry plus
   Java-only `Duration` overloads (owner revision of "`long` seconds"), `Clock` only as an impl
@@ -1046,11 +1046,13 @@ part uploads. Design decisions (owner, 2026-11-22):
     from a temporary directory.
   - A worker deletes every object it creates, and completes or aborts every multipart upload it
     starts, in the same operation.
-- **Workload** (weights out of 100). Every outcome is verified (digests, sizes, statuses, error
-  types), and an expected error counts as a success:
+- **Workload** (weights out of 110: 100 at first, 102 with the copy of `1.0.0-RC.2`, 110 with the
+  range forms and the cancel mid-range of `1.0.0-RC.3`). Every outcome is verified (digests, sizes,
+  statuses, error types), and an expected error counts as a success:
   - buffered round trip, 20: put, get, head, delete; 0 B to 1 MiB.
   - streamed download, 12: a fixture, digest-checked; one in four reads with a slow consumer.
-  - ranged download, 6.
+  - ranged downloads, 12 (6 before `1.0.0-RC.3`): `first-last` within the object, 6; `first-`,
+    `-suffix` and a clamped end, 2 each.
   - streamed upload, 8: `putObject(ReadStream)`, 0 B to 24 MiB, single PUT and multipart.
   - file upload, 4: `putFile`, 1 KiB to 17 MiB.
   - presigned, 14:
@@ -1060,10 +1062,13 @@ part uploads. Design decisions (owner, 2026-11-22):
   - cancels, 8:
     - a 24 MiB object stream cancelled after its first chunk;
     - a streamed upload whose source fails after 9 MiB, which must be aborted.
+  - cancel mid-range, 2 (since `1.0.0-RC.3`): a 1 MiB range cancelled at its first chunk, then
+    read again on the same client.
   - listings, 8: ListObjectsV2 paging, ListBuckets, ListMultipartUploads.
   - expected errors, 10: 404 on get and head, 403 with a wrong secret, the size cap, an invalid
     key, a completion with a wrong ETag.
   - multipart lifecycle, 4: create, list parts, abort.
+  - copy, 8 (since `1.0.0-RC.2`; see "Release sequence after 1.0.0-RC.1").
 - **Silo's trash:**
   - Silo moves deleted objects' data to `.minio.sys/tmp/.trash` and purges it every 5 min by
     default. At the soak's rate (about 150 MiB/s) that's tens of GiB, and the first validation runs
@@ -1671,6 +1676,8 @@ part uploads. Design decisions (owner, 2026-11-22):
     first byte; the previous single-PUT result; a constructor call, and `noStackTrace` through
     `S3ClientException`, in impl code; parts not marked as part of an upload) each fail only the
     tests meant to catch them.
+  - Done on 2026-12-13 (step 9 below): the manual's "Errors" section also names the operations
+    whose outcome can be unknown, as the javadoc does, and what to read back after each.
 - **The stalled-server stub, `1.0.0-RC.3`** (owner decision, 2026-12-04): on Vert.x 5.2.3 a
   paused HTTP server drops a paused request's pooled body buffers unreleased when the connection
   closes (Vert.x issue #6589, fixed by PR #6597, merged into the `5.2` branch on 2026-11-26 for
@@ -1897,6 +1904,18 @@ part uploads. Design decisions (owner, 2026-11-22):
       a checkpoint; nothing waiting or in flight, and no `CLOSE_WAIT`, open upload, leftover
       object or leak report; nothing left after closing. Resident memory peaked at 903 MiB in the
       samples, at 4 minutes.
+  - Done on 2026-12-13 (step 9 below): the manual's "Relaying ranges to HTTP clients" relays a
+    `Range` request to an `HttpServerResponse` with a compiling example, `Examples.relayRange`:
+    the status (`206` or `200`), `Content-Range`, `Accept-Ranges` and `Content-Length` from the
+    metadata, backpressure through a pipe, a cancel when the HTTP client disconnects, a `416`
+    passed on as `416` and a rejected `206` answered `502`. It relays one range of the forms
+    `getObjectStream` takes, answers `416` itself, before any request, to one whose last byte
+    comes before its first or to a suffix of zero bytes (owner decision, 2026-12-13), and sends
+    the whole object for any other `Range`, or one under `If-Range`, as RFC 9110 lets a server
+    do. If the stream fails, the example cancels the response instead of ending it.
+    `RelayStubTest` runs it. "Reads and their connections" says, for each way a read ends,
+    whether its connection goes back to the pool or is closed, and that no timeout limits how
+    long a read takes in all.
 - **Failure messages that can't echo an external backend's configuration** (owner decision,
   2026-12-12): before the owner runs the External suites, no failure message in a suite that can
   run against an external backend, or in a helper such a suite uses, quotes a response body, a
@@ -1932,7 +1951,9 @@ part uploads. Design decisions (owner, 2026-11-22):
     returns on a worker, on Vert.x 5.2.3 and 5.2.4 alike.
   - Fixed in `1.0.0-RC.3`: `handleFailure` ignores every failure once the stream is cancelled,
     so the task `cancel()` scheduled always delivers the cancellation, on the stream's context,
-    after `cancel()` returns, on every caller kind. No API change.
+    after `cancel()` returns, on every caller kind. No API change. The javadoc of `cancel()` said
+    only that the exception handler "then receives" the cancellation; since step 9 it says that
+    the handler receives it on the stream's context, after `cancel()` returns.
   - Tests: `TransportStubTest` cancels a stream on an event loop, a worker and a virtual thread,
     paused right after its head and from its data handler, on a client with one pooled
     connection: the exception handler runs once, on the stream's context and after `cancel()`
@@ -2014,6 +2035,45 @@ part uploads. Design decisions (owner, 2026-11-22):
      mark of 1,013 MiB with `-Xmx512m`, so a container sized by the README's rule, 512 MiB above
      the heap's maximum, would have had 11 MiB to spare. The manual also notes the known issue
      of a full, bounded event-loop task queue (owner decision, 2026-12-12; see "Known issues").
+     - Done on 2026-12-13: the manual's "Reads and their connections" says, for each way a read
+       ends, whether its connection goes back to the pool or is closed; "Relaying ranges to HTTP
+       clients" relays a `Range` request with `Examples.relayRange`; "Errors" names the
+       operations whose outcome can be unknown, and what to read back after each; "Contexts and
+       threading" notes the bounded-queue issue, which AGENTS.md now records next to Vert.x
+       issue #6614 (see "Known issues"). The javadoc of `cancel()` says that the handler
+       receives the cancellation on the stream's context, after `cancel()` returns. The README's
+       memory guidance, under "Running in Kubernetes", asks for at least 768 MiB between the
+       heap's maximum and the container's limit, about one and a half times the 501 MiB above
+       the heap that the soak of `1.0.0-RC.2` reached, with that measurement behind it,
+       re-checked by the soak of `1.0.0-RC.3`. Its "What changed in 1.0.0-RC.3" is for users of
+       `1.0.0-RC.2`; its coordinates change in the release commit. One spelling across the docs
+       and the test comments, "behavior", as in the javadoc and in Vert.x.
+       - The examples that send an object stream as an HTTP response pipe it with
+         `endOnFailure(false)`, and cancel the response if the stream fails, as the javadoc of
+         `S3ObjectStream` now says (owner decision, 2026-12-13; AGENTS.md records it).
+         `send(stream)` and `pipeTo` end their destination when their source fails: with a
+         `Content-Length`, the HTTP client then waits for bytes that never come, on a connection
+         kept open; without one, it takes the truncated body for the whole object.
+         `response.cancel()` closes an HTTP/1.x connection until the response has ended
+         (`Http1ServerResponse.reset`, Vert.x 5.2.4).
+       - `relayRange` answers `416` itself, before any request, to a range whose last byte comes
+         before its first, which RFC 9110 calls invalid and lets a server reject, and to a
+         suffix of zero bytes, which can't be satisfied and which RFC 9110 asks a server to
+         answer with `416` (owner decision, 2026-12-13). `getObjectStream` rejects both. A `502`
+         is left for a `206` the client rejects, and for failures that aren't the HTTP client's.
+       - `RelayStubTest` (owner decision, 2026-12-13) runs both examples between a stub S3 server
+         and an HTTP client on a plain socket: 19 tests on JDK 21, with paranoid leak detection,
+         no leak report and nothing logged. Controls, each in a scratch copy: with `send(stream)`
+         in place of the pipe in both examples, the four mid-body tests fail (with a
+         `Content-Length`, 900 bytes of the next response taken for the rest of the body; with a
+         chunked body, its last chunk); without the `416` check, `bytes=5-3` gets `502`; without
+         the close handlers, both disconnect tests fail at their 30 s safety net. A first
+         version of the disconnect test passed without the close handlers: its HTTP client
+         disconnected while data still flowed, and a write that failed cancelled the stream. Its
+         client now reads everything the stub sent before it disconnects.
+       - A scratch probe (not committed) had shown the same before, and a pipe that stalls: while
+         the HTTP client read nothing, the stub stopped at 8.3 MiB of a 64 MiB body, which then
+         arrived intact.
   10. The release commit and its 15-minute validation soak; then the owner's 8-hour soak
       (gate 5), the `Ceph RGW` and `Release dry run` workflows on `master`, and the release note
       (see "Phase 6 — release checklist"). The tag, its push and publishing wait for the
@@ -2051,7 +2111,7 @@ part uploads. Design decisions (owner, 2026-11-22):
     the stalled-server tests without the idle timeout. Once they pass, the bump removes the docs'
     notes, the AGENTS.md entry, this entry and the tests' idle timeout.
 - **A full, bounded event-loop task queue loses completions from other threads** (Vert.x 5.2.4
-  and Netty 4.2.22.Final behaviour, recorded on 2026-12-12 by owner decision; R1 and R4). Only
+  and Netty 4.2.22.Final behavior, recorded on 2026-12-12 by owner decision; R1 and R4). Only
   when an application bounds Netty's queue with `io.netty.eventLoop.maxPendingTasks` and it is
   full, completing a context-bound promise from another thread throws
   `RejectedExecutionException`, and its listeners never run. That applies to every Future
@@ -2066,8 +2126,15 @@ part uploads. Design decisions (owner, 2026-11-22):
     is full, Netty rejects the task, and the exception reaches the thread completing the promise.
   - In the library: no workaround. A context-less promise would break rule 3, and catching the
     exception would be a workaround. The default queue is unbounded, so an application that
-    leaves `io.netty.eventLoop.maxPendingTasks` unset isn't affected. The manual's note on it
-    comes in step 9 of the `1.0.0-RC.3` order of work.
+    leaves `io.netty.eventLoop.maxPendingTasks` unset isn't affected. The manual notes it under
+    "Contexts and threading" (step 9 of the `1.0.0-RC.3` order of work), and AGENTS.md records it
+    next to Vert.x issue #6614.
+  - Upstream (owner decision, 2026-12-13): not a bug. Netty's API documentation gives
+    `maxPendingTasks` as the number of pending tasks past which an event loop rejects new ones,
+    and its default rejection handler throws `RejectedExecutionException`; the bound is the
+    application's choice. So there is no reproducer and no upstream report.
+  - Removal: none while the library completes context-bound promises across threads (owner
+    decision, 2026-12-13).
 
 ### Fixed known issues
 - **Undeploy and `Vertx.close()` could leave multipart uploads on the server** (found 2026-12-04;
@@ -2160,16 +2227,16 @@ again, keep the full log.
   with `S3_TEST_CEPH=true`; skipped otherwise. Silo stays the default for regular runs.
 - **Steps:** (1) backend and suites; (2) a separate CI job (`.github/workflows/ceph.yml`, manual
   trigger and weekly schedule, JDK 21), and `1.0.0-RC.1` gate 6 (the `1.0.0` gates become 7 and
-  8); (3) docs: the Silo/Ceph/AWS behaviour table and the Spaces notes. GitHub runs scheduled and
+  8); (3) docs: the Silo/Ceph/AWS behavior table and the Spaces notes. GitHub runs scheduled and
   manually dispatched workflows from the default branch, so the job couldn't start before
   `revamping` was merged into `master` (2026-12-03).
 
-### Server behaviour: Silo, Ceph RGW v20 and AWS (verified 2026-11-22)
+### Server behavior: Silo, Ceph RGW v20 and AWS (verified 2026-11-22)
 Silo `RELEASE.2026-11-12T00-00-00Z` and Ceph RGW `v20.2.5` (single node, RADOS on memstore) were
 checked with the shared suites and with `curl --aws-sigv4`; AWS is as documented and as the suites
 expect by default. Each difference is an explicit expectation in the backend's subclasses.
 
-| Behaviour | AWS | Silo | Ceph RGW v20 |
+| Behavior | AWS | Silo | Ceph RGW v20 |
 |---|---|---|---|
 | ListMultipartUploads prefix | Matches the start of keys | Whole keys only | Start of keys |
 | ListMultipartUploads paging | Pages | Doesn't page (everything at once) | Pages |
