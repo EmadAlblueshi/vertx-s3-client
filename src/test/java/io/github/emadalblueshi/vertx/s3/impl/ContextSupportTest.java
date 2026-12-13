@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -20,6 +22,7 @@ import io.github.emadalblueshi.vertx.s3.NettyLeakCheck;
 import io.vertx.core.Context;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.ThreadingModel;
 import io.vertx.core.VerticleBase;
 import io.vertx.core.Vertx;
@@ -28,13 +31,15 @@ import io.vertx.core.internal.Closeable;
 import io.vertx.core.internal.CloseableResource;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
+import io.vertx.junit5.Checkpoint;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 
 /**
  * {@link ContextSupport#createOwned}, which the transport creates its HTTP client with: the
  * resource registers itself with a scope that only its owner closes, the caller's context stays
- * current whatever its threading model, and a failure is thrown, not reported to Vert.x.
+ * current whatever its threading model, and a failure is thrown, not reported to Vert.x. And
+ * {@link ContextSupport.Caller#bind} of a Future that has already completed.
  */
 @ExtendWith(NettyLeakCheck.class)
 @ExtendWith(VertxExtension.class)
@@ -149,6 +154,44 @@ class ContextSupportTest {
     CloseableResource<Closeable> registered = ((VertxInternal) vertx).registerResource(resource);
     assertNotNull(registered, "registered with an open close future");
     return registered;
+  }
+
+  /**
+   * Binding a Future that has already completed gives a Future that has too, bound to the caller's
+   * context, with no listener on the Future it binds: that one is bound to a context of a closed
+   * {@code Vertx}, which rejects a listener at once (the control). A listener added from this
+   * non-Vert.x thread runs on the caller's context, which a context-less Future's never does.
+   */
+  @Test
+  void bindingACompletedFutureAddsNoListenerAndStaysOnTheCallersContext(Vertx vertx, VertxTestContext testContext)
+    throws Exception {
+    Vertx closed = Vertx.vertx();
+    ContextInternal closedContext = (ContextInternal) closed.getOrCreateContext();
+    closed.close().toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
+    Future<String> succeeded = closedContext.succeededFuture("value");
+    IllegalStateException boom = new IllegalStateException("boom");
+    Future<String> failed = closedContext.failedFuture(boom);
+    assertThrows(RejectedExecutionException.class, () -> succeeded.onComplete(ar -> { }), "the control");
+
+    Context callers = vertx.getOrCreateContext();
+    Promise<ContextSupport.Caller> captured = Promise.promise();
+    callers.runOnContext(v -> captured.complete(ContextSupport.capture(vertx)));
+    ContextSupport.Caller caller = captured.future().toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
+    Future<String> boundSuccess = caller.bind(succeeded);
+    Future<String> boundFailure = caller.bind(failed);
+    assertTrue(boundSuccess.isComplete() && boundFailure.isComplete(), "completed at once");
+    assertEquals("value", boundSuccess.result());
+    assertSame(boom, boundFailure.cause());
+
+    Checkpoint onCallersContext = testContext.checkpoint(2);
+    boundSuccess.onComplete(ar -> testContext.verify(() -> {
+      assertSame(callers, Vertx.currentContext());
+      onCallersContext.flag();
+    }));
+    boundFailure.onComplete(ar -> testContext.verify(() -> {
+      assertSame(callers, Vertx.currentContext());
+      onCallersContext.flag();
+    }));
   }
 
   /**

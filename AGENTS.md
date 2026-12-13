@@ -59,10 +59,10 @@ Where this file and the rules disagree, stop and ask the owner.
   (`autoPublish` is off). Pushes to `master` deploy `-SNAPSHOT` versions to the Central Portal's
   snapshot repository. The GitHub releases are the release notes; there is no CHANGELOG (see
   "CI", and "Phase 6 — release checklist" in the plan).
-- **Known issues:** a reset request can keep its connection (Vert.x issue #6614), and a full,
-  bounded event-loop task queue loses completions from other threads, both under "S3
-  conventions" and in "Known issues" in the plan. Known workarounds: none (see "No workarounds"
-  under "Core principles").
+- **Known issues:** a reset request can keep its connection (Vert.x issue #6614), a full,
+  bounded event-loop task queue loses completions from other threads, and listeners can't run on
+  a closed `Vertx`, all three under "S3 conventions" and in "Known issues" in the plan. Known
+  workarounds: none (see "No workarounds" under "Core principles").
 
 ## Scope and non-goals (owner decision, 2026-11-20; applies to every remaining step)
 **Goal:** a simple, clean, lean, efficient Vert.x S3 client for basic bucket and object operations,
@@ -458,6 +458,9 @@ and any addition to the public API means a new RC.
     while the server keeps up.
   - The source must not change a buffer after emitting it, as with any `WriteStream`; the
     `putObject(ReadStream)` javadoc says so.
+  - Once the upload ends or fails, the handlers it set on the source are cleared, as a Vert.x
+    pipe clears its source's (owner decision, 2026-12-13): a source resumed afterwards no longer
+    feeds the upload.
   - Over plain HTTP each part is hashed incrementally as its chunks arrive, copied through one
     reused array.
 
@@ -529,6 +532,20 @@ and any addition to the public API means a new RC.
   "Contexts and threading", where an application that leaves the property unset isn't affected.
   No removal condition while the library completes context-bound promises across threads (see
   "Known issues" in the plan).
+- **Known issue: listeners can't run on a closed `Vertx`** (Vert.x 5.2.4; owner decision,
+  2026-12-13). Every Future the client returns is bound to a context of its `Vertx` (Vert.x rules
+  2 and 3); with a default `Vertx`, an event-loop context. Once that `Vertx` is closed, it runs
+  nothing there: adding a listener to such a Future throws `RejectedExecutionException` at once.
+  Each method returning a Future still completes at once and throws nothing: an operation's Future
+  has failed with "The S3 client is closed", and `close()`'s has succeeded. To keep it so,
+  `S3ClientImpl` composes inside the operation `S3ClientImpl.call` runs, never on the Future it
+  returns, and `ContextSupport.Caller.bind` returns the outcome of a Future that has already
+  completed without adding a listener to it. `S3ClientImplLifecycleTest` checks every method, and
+  the rejected listener, on all four caller kinds. Not a bug upstream, so there is no upstream
+  report. The library doesn't work around it: a context-less Future would break rule 3. The
+  `S3Client` javadoc and the manual, under "Closing", say not to use a client after its `Vertx` is
+  closed. No removal condition while every Future is bound to a context of the client's `Vertx`
+  (see "Known issues" in the plan).
 - Large objects are never buffered in memory. `getObject` (Buffer) is for small objects only and
   is size-capped: it fails with an `S3ClientException` pointing to `getObjectStream` instead of
   buffering a body over the cap. `getObjectStream` streams the body with backpressure.

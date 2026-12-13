@@ -32,7 +32,11 @@ import io.vertx.core.streams.ReadStream;
  * A client is thread-safe and can be shared between verticles. It is bound to the {@code Vertx}
  * it was created with. Created inside a verticle, it is closed automatically when that verticle
  * is undeployed, like a Vert.x {@code HttpClient}. Otherwise it is closed with its {@code Vertx}.
- * Don't use a client after its {@code Vertx} is closed: Vert.x can no longer deliver results.
+ * Don't use a client after its {@code Vertx} is closed. Each method returning a Future still
+ * returns one that has completed: failed with "The S3 client is closed", or succeeded for
+ * {@code close()}. But with a default {@code Vertx}, that Future is bound to an event-loop
+ * context, and a closed {@code Vertx} runs nothing there: adding a listener to it throws
+ * {@code RejectedExecutionException}.
  */
 @VertxGen
 public interface S3Client {
@@ -169,7 +173,7 @@ public interface S3Client {
    *
    * @param bucket the bucket name
    * @param key the object key
-   * @param body the content; the upload sets its handlers
+   * @param body the content; the upload sets its handlers, and clears them once it ends or fails
    * @return the object's ETag as sent by the server, or {@code null} if a single PutObject's
    *     response had none
    */
@@ -180,7 +184,7 @@ public interface S3Client {
    *
    * @param bucket the bucket name
    * @param key the object key
-   * @param body the content; the upload sets its handlers
+   * @param body the content; the upload sets its handlers, and clears them once it ends or fails
    * @param options the content type and user metadata; {@code null} for none
    * @return the object's ETag as sent by the server, or {@code null} if a single PutObject's
    *     response had none

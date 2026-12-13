@@ -120,14 +120,14 @@ public final class S3ClientImpl implements S3Client {
   @Override
   public Future<S3ListBucketsResult> listBuckets() {
     ContextSupport.Caller caller = ContextSupport.capture(vertx);
-    return call(caller, null, () -> transport.execute(caller, S3Request.service(HttpMethod.GET)))
+    return call(caller, null, () -> transport.execute(caller, S3Request.service(HttpMethod.GET))
       .compose(response -> {
         try {
           return caller.succeeded(ResponseParsers.listBuckets(response.body));
         } catch (XmlParseException e) {
           return caller.failed(S3ClientException.outcomeKnown("Invalid ListBuckets response: " + e.getMessage(), e));
         }
-      });
+      }));
   }
 
   @Override
@@ -153,7 +153,7 @@ public final class S3ClientImpl implements S3Client {
       problem = ObjectRequests.listProblem(options);
     }
     return call(caller, problem, () -> transport.execute(caller,
-        new S3Request(HttpMethod.GET, bucket, null, ObjectRequests.listQuery(options), List.of(), null)))
+        new S3Request(HttpMethod.GET, bucket, null, ObjectRequests.listQuery(options), List.of(), null))
       .compose(response -> {
         S3ListObjectsResult result;
         try {
@@ -167,7 +167,7 @@ public final class S3ClientImpl implements S3Client {
             "ListObjectsV2 response is truncated but has no continuation token", null));
         }
         return caller.succeeded(result);
-      });
+      }));
   }
 
   @Override
@@ -308,8 +308,8 @@ public final class S3ClientImpl implements S3Client {
         size -> S3ClientException.outcomeKnown("The object is larger than the getObject limit of " + limit + " bytes"
           + (size >= 0 ? " (" + size + " bytes)" : "") + ": use getObjectStream, or raise "
           + "S3ClientOptions.maxBufferedObjectSize", null),
-        response -> ObjectRequests.partialContentProblem(null, response.statusCode(), response.headers())))
-      .map(response -> response.body);
+        response -> ObjectRequests.partialContentProblem(null, response.statusCode(), response.headers()))
+      .map(response -> response.body));
   }
 
   @Override
@@ -332,16 +332,16 @@ public final class S3ClientImpl implements S3Client {
   public Future<S3ObjectMetadata> headObject(String bucket, String key) {
     ContextSupport.Caller caller = ContextSupport.capture(vertx);
     return call(caller, objectProblem(bucket, key), () -> transport.execute(caller,
-        S3Request.object(HttpMethod.HEAD, bucket, key, List.of(), null)))
-      .map(response -> ObjectRequests.metadata(response.headers));
+        S3Request.object(HttpMethod.HEAD, bucket, key, List.of(), null))
+      .map(response -> ObjectRequests.metadata(response.headers)));
   }
 
   @Override
   public Future<Void> deleteObject(String bucket, String key) {
     ContextSupport.Caller caller = ContextSupport.capture(vertx);
     return call(caller, objectProblem(bucket, key), () -> transport.execute(caller,
-        S3Request.object(HttpMethod.DELETE, bucket, key, List.of(), null)))
-      .mapEmpty();
+        S3Request.object(HttpMethod.DELETE, bucket, key, List.of(), null))
+      .mapEmpty());
   }
 
   @Override
@@ -365,7 +365,7 @@ public final class S3ClientImpl implements S3Client {
     }
     List<Map.Entry<String, String>> copyHeaders = headers;
     return call(caller, problem, () -> transport.execute(caller,
-        S3Request.object(HttpMethod.PUT, destinationBucket, destinationKey, copyHeaders, null)))
+        S3Request.object(HttpMethod.PUT, destinationBucket, destinationKey, copyHeaders, null))
       .compose(response -> {
         try {
           return caller.succeeded(ResponseParsers.copyObject(response));
@@ -374,7 +374,7 @@ public final class S3ClientImpl implements S3Client {
         } catch (XmlParseException e) {
           return caller.failed(S3ClientException.outcomeUnknown("Invalid CopyObject response: " + e.getMessage(), e));
         }
-      });
+      }));
   }
 
   @Override
@@ -645,7 +645,7 @@ public final class S3ClientImpl implements S3Client {
   private Future<Void> bucketRequest(HttpMethod method, String bucket, Buffer body) {
     ContextSupport.Caller caller = ContextSupport.capture(vertx);
     return call(caller, BucketNames.problem(bucket, config),
-      () -> transport.execute(caller, S3Request.bucket(method, bucket, body))).mapEmpty();
+      () -> transport.execute(caller, S3Request.bucket(method, bucket, body)).mapEmpty());
   }
 
   /**
@@ -690,7 +690,9 @@ public final class S3ClientImpl implements S3Client {
 
   /**
    * Runs {@code operation} unless the client is closed or {@code problem} (an argument check)
-   * is set; either way the result is bound to the caller's context.
+   * is set; either way the result is bound to the caller's context. Compose inside
+   * {@code operation}, never on the Future returned: once the client's {@code Vertx} is closed,
+   * that Future has already failed, and a closed {@code Vertx} may reject a listener at once.
    */
   private <T> Future<T> call(ContextSupport.Caller caller, String problem, Supplier<Future<T>> operation) {
     if (shutdown != null) {

@@ -522,6 +522,62 @@ class TransportStubTest {
     })));
   }
 
+  /**
+   * A server that reads the request and never answers: the connection's 1 s idle timeout, the
+   * only bound on that wait, ends the request (R1). Its outcome is unknown for a write the server
+   * read whole, and known for a read. The idle timeout may fire before the request is written,
+   * which leaves the outcome known: nothing waits for a step it can preempt, and every check holds
+   * in either order. The server sees its connection close after any request it read.
+   */
+  @ParameterizedTest
+  @EnumSource(value = Operation.class, names = {"GET_OBJECT", "PUT_OBJECT", "COPY_OBJECT"})
+  void anUnansweredRequestFailsAtTheIdleTimeoutWithItsOutcome(Operation operation, VertxTestContext testContext) {
+    AtomicInteger read = new AtomicInteger();
+    Promise<Void> closed = Promise.promise();
+    vertx.createHttpServer()
+      .connectionHandler(connection -> connection.closeHandler(v -> closed.tryComplete()))
+      .requestHandler(request -> request.body().onSuccess(body -> read.incrementAndGet()))
+      .listen(0, "localhost")
+      .compose(silent -> {
+        S3ClientOptions options = options(silent.actualPort(), false);
+        options.getHttpClientOptions().setIdleTimeout(1);
+        S3Client client = S3Client.create(vertx, options);
+        return run(operation, client)
+          .<Void>transform(ar -> closed.future().onSuccess(v -> testContext.verify(() -> {
+            S3ClientException failure = assertInstanceOf(S3ClientException.class, ar.cause());
+            assertEquals(operation.writes && read.get() == 1, failure.isOutcomeUnknown(), failure::toString);
+          })))
+          .eventually(client::close)
+          .eventually(silent::close);
+      })
+      .onComplete(testContext.succeedingThenComplete());
+  }
+
+  /**
+   * A {@code 502}, {@code 503} or {@code 504} without an S3 error code, as a proxy or load balancer
+   * answers while the request may go on, after a write the stub read: an {@code S3ServiceException}
+   * with that status and no error code, which the docs tell callers to treat as an unknown outcome.
+   */
+  @ParameterizedTest
+  @MethodSource("writesAndProxyStatuses")
+  void aProxyErrorAfterAWriteIsAServiceExceptionWithoutAnErrorCode(Operation operation, int status,
+                                                                     VertxTestContext testContext) {
+    responder.set(c -> new Stub(status, "<html><body>" + status + " from a proxy</body></html>"));
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    run(operation, client).eventually(client::close).onComplete(testContext.failing(e -> testContext.verify(() -> {
+      S3ServiceException failure = assertInstanceOf(S3ServiceException.class, e);
+      assertEquals(status, failure.getStatusCode());
+      assertNull(failure.getErrorCode(), "no S3 error code");
+      assertEquals(1, requests.get(), "the stub read the whole request");
+      testContext.completeNow();
+    })));
+  }
+
+  static Stream<Arguments> writesAndProxyStatuses() {
+    return Stream.of(Operation.values()).filter(operation -> operation.writes)
+      .flatMap(operation -> Stream.of(502, 503, 504).map(status -> Arguments.of(operation, status)));
+  }
+
   /** Runs {@code operation} with small arguments; it fails against the stubs of the tests above. */
   private Future<?> run(Operation operation, S3Client client) {
     switch (operation) {
@@ -1678,6 +1734,131 @@ class TransportStubTest {
       return failure;
     } finally {
       await(own.close());
+    }
+  }
+
+  // --- an object stream open when its client closes: one failure, the connection closed ----------
+  // Each stream is opened against a stub that sends the head and withholds the body, and is left
+  // paused, or flowing with no data arriving.
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void closingTheClientFailsAnOpenObjectStreamOnceAndClosesItsConnection(boolean flowing,
+                                                                          VertxTestContext testContext) {
+    responder.set(c -> new Stub(200, "").header("Content-Length", "1000000").headersOnly());
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    StreamEvents events = new StreamEvents();
+    client.getObjectStream("bucket", "key")
+      .compose(stream -> {
+        events.watch(stream, flowing);
+        return client.close();
+      })
+      .compose(v -> connectionClosed())
+      .compose(v -> events.settled.future())
+      .onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+        events.assertFailedOnce();
+        testContext.completeNow();
+      })));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void undeployFailsAnOpenObjectStreamOnceOnAnEventLoop(boolean flowing, VertxTestContext testContext) {
+    undeployFailsAnOpenObjectStreamOnce(ThreadingModel.EVENT_LOOP, flowing, testContext);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void undeployFailsAnOpenObjectStreamOnceOnAWorker(boolean flowing, VertxTestContext testContext) {
+    undeployFailsAnOpenObjectStreamOnce(ThreadingModel.WORKER, flowing, testContext);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @Tag("virtual-threads")
+  void undeployFailsAnOpenObjectStreamOnceOnAVirtualThread(boolean flowing, VertxTestContext testContext) {
+    undeployFailsAnOpenObjectStreamOnce(ThreadingModel.VIRTUAL_THREAD, flowing, testContext);
+  }
+
+  /**
+   * Undeploying the verticle that created the client, with an object stream open: the stream
+   * fails once, on its context, and its connection is closed.
+   */
+  private void undeployFailsAnOpenObjectStreamOnce(ThreadingModel threadingModel, boolean flowing,
+                                                   VertxTestContext testContext) {
+    responder.set(c -> new Stub(200, "").header("Content-Length", "1000000").headersOnly());
+    StreamEvents events = new StreamEvents();
+    vertx.deployVerticle(new VerticleBase() {
+        @Override
+        public Future<?> start() {
+          S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+          return client.getObjectStream("bucket", "key").onSuccess(stream -> events.watch(stream, flowing));
+        }
+      }, new DeploymentOptions().setThreadingModel(threadingModel))
+      .compose(vertx::undeploy)
+      .compose(v -> connectionClosed())
+      .compose(v -> events.settled.future())
+      .onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+        events.assertFailedOnce();
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * Closing Vert.x with an object stream open, the client created outside any verticle: the
+   * stream fails once and its connection is closed. Checked once {@code Vertx.close()} has
+   * completed, on its own thread: the closed instance runs nothing more, so the count is final.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void closingVertxFailsAnOpenObjectStreamOnceAndClosesItsConnection(boolean flowing,
+                                                                      VertxTestContext testContext) {
+    responder.set(c -> new Stub(200, "").header("Content-Length", "1000000").headersOnly());
+    Vertx other = Vertx.vertx();
+    S3Client client = S3Client.create(other, options(http.actualPort(), false));
+    StreamEvents events = new StreamEvents();
+    client.getObjectStream("bucket", "key").onComplete(opened -> {
+      if (opened.succeeded()) {
+        events.watch(opened.result(), flowing);
+      }
+      other.close().onComplete(closed -> {
+        testContext.verify(() -> {
+          assertTrue(opened.succeeded(), "the stream was opened");
+          assertTrue(closed.succeeded(), "Vert.x closed");
+        });
+        connectionClosed().onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+          events.assertFailedOnce();
+          testContext.completeNow();
+        })));
+      });
+    });
+  }
+
+  /** The events of an object stream, counted on its context. */
+  private static final class StreamEvents {
+    final List<Throwable> failures = new CopyOnWriteArrayList<>();
+    final AtomicInteger ends = new AtomicInteger();
+    final AtomicInteger chunks = new AtomicInteger();
+    /** Completes after the first failure and every task its context had queued by then. */
+    final Promise<Void> settled = Promise.promise();
+
+    /** Watches {@code stream}, which stays paused unless {@code flowing}. */
+    void watch(S3ObjectStream stream, boolean flowing) {
+      stream.endHandler(v -> ends.incrementAndGet());
+      stream.exceptionHandler(e -> {
+        failures.add(e);
+        Vertx.currentContext().runOnContext(v -> settled.tryComplete());
+      });
+      if (flowing) {
+        stream.handler(chunk -> chunks.incrementAndGet()).resume();
+      }
+    }
+
+    void assertFailedOnce() {
+      assertEquals(1, failures.size(), () -> "one failure: " + failures);
+      assertEquals(0, ends.get(), "no end");
+      assertEquals(0, chunks.get(), "no data");
+      assertFalse(assertInstanceOf(S3ClientException.class, failures.get(0)).isOutcomeUnknown(), "a read");
     }
   }
 

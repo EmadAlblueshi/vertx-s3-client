@@ -36,6 +36,8 @@ import io.vertx.core.streams.ReadStream;
  *   and the result fails with the original cause; a failed abort is attached as suppressed. When
  *   the client closes, a part in flight is reset instead, so the abort goes out while the
  *   transport is still open; a completion (or single PutObject) in flight is left to finish.</li>
+ *   <li>Once the upload ends or fails, the handlers it set on the source are cleared, as a Vert.x
+ *   pipe clears its source's: a source resumed afterwards no longer feeds the upload.</li>
  * </ul>
  */
 final class StreamingUpload implements ActiveUpload {
@@ -96,8 +98,31 @@ final class StreamingUpload implements ActiveUpload {
     source.handler(chunk -> caller.execute(() -> onChunk(chunk)));
     source.exceptionHandler(cause -> caller.execute(() -> fail(cause)));
     source.endHandler(v -> caller.execute(this::onEnd));
+    result.future().onComplete(ar -> releaseSource());
     caller.execute(this::resumeSource);
     return result.future();
+  }
+
+  /**
+   * Clears the handlers {@link #start()} set on the source, as Vert.x's pipe does once it ends,
+   * each setter's failure ignored. On the caller's context, where they were set.
+   */
+  private void releaseSource() {
+    try {
+      source.handler(null);
+    } catch (RuntimeException ignore) {
+      // best effort, as in Vert.x's pipe
+    }
+    try {
+      source.exceptionHandler(null);
+    } catch (RuntimeException ignore) {
+      // best effort, as in Vert.x's pipe
+    }
+    try {
+      source.endHandler(null);
+    } catch (RuntimeException ignore) {
+      // best effort, as in Vert.x's pipe
+    }
   }
 
   /**

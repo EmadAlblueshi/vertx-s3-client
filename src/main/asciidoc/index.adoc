@@ -803,6 +803,14 @@ A client created inside a verticle is closed when the verticle is undeployed, an
 when its `Vertx` instance is closed, in the same way: its uploads in progress are aborted, within
 the same 10 seconds, before its connections are closed.
 
+Don't use a client after its `Vertx` is closed. Every asynchronous method still returns a `Future`
+that has already completed, and none throws: an operation's `Future` has failed with
+"The S3 client is closed", and `close()`'s has succeeded. Known issue (Vert.x 5.2.4): with a
+default `Vertx`, that `Future` is bound to an event-loop context of the closed `Vertx`, which runs
+nothing: adding a listener to it throws `RejectedExecutionException`, and its listeners never run.
+That holds for every `Future` bound to an event-loop context of a closed `Vertx`, the client's
+included.
+
 Set an idle timeout in production: it's what bounds a request whose server or network goes silent
 (see "Transport options"). Known issue (Vert.x 5.2.3 and 5.2.4): an upload that fails, or that
 closing cuts off, while the server or the network has stopped taking its data leaves its

@@ -69,6 +69,7 @@ import io.vertx.core.spi.metrics.HttpClientMetrics;
 import io.vertx.core.spi.metrics.VertxMetrics;
 import io.vertx.core.spi.observability.HttpRequest;
 import io.vertx.core.spi.observability.HttpResponse;
+import io.vertx.core.streams.WriteStream;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 
@@ -330,6 +331,54 @@ class StreamingUploadStubTest {
       assertEquals(200, assertInstanceOf(S3ServiceException.class, e).getStatusCode());
       List<String> sent = descriptionsWithoutBodies(Integer.MAX_VALUE);
       assertEquals("DELETE /bucket/k?uploadId=up-1 ", sent.get(sent.size() - 1));
+      testContext.completeNow();
+    })));
+  }
+
+  // --- the source's handlers: cleared once the upload ends, as Vert.x's pipe clears them ---------
+
+  @Test
+  void anUploadClearsTheHandlersItSetOnItsSourceOnceItSucceeds(VertxTestContext testContext) {
+    ScriptedReadStream source = source();
+    Future<String> upload = upload(client(), source, null, 4);
+    source.whenResumed().onComplete(testContext.succeeding(v -> {
+      testContext.verify(() -> assertTrue(source.handlersSet(), "the upload reads through its handlers"));
+      source.emit("abcd").compose(x -> source.emit("e")).compose(x -> source.end());
+    }));
+    upload.onComplete(testContext.succeeding(etag -> testContext.verify(() -> {
+      assertEquals("\"etag-final\"", etag);
+      assertTrue(source.handlersCleared(), "the upload has ended: its handlers are cleared");
+      testContext.completeNow();
+    })));
+  }
+
+  @Test
+  void aFailedUploadClearsTheHandlersItSetOnItsSource(VertxTestContext testContext) {
+    ScriptedReadStream source = source();
+    Future<String> upload = upload(client(), source, null, 4);
+    RuntimeException boom = new RuntimeException("source failed");
+    source.whenResumed().onComplete(testContext.succeeding(v -> {
+      testContext.verify(() -> assertTrue(source.handlersSet(), "the upload reads through its handlers"));
+      source.emit("ab").compose(x -> source.fail(boom));
+    }));
+    upload.onComplete(testContext.failing(e -> testContext.verify(() -> {
+      assertSame(boom, e);
+      assertTrue(source.handlersCleared(), "the upload has failed: its handlers are cleared");
+      testContext.completeNow();
+    })));
+  }
+
+  /** The control: Vert.x's own pipe, which the upload follows, clears its source's handlers too. */
+  @Test
+  void vertxPipeClearsItsSourceHandlersOnceItEnds(VertxTestContext testContext) {
+    ScriptedReadStream source = source();
+    Future<Void> piped = source.pipeTo(new Sink());
+    source.whenResumed().onComplete(testContext.succeeding(v -> {
+      testContext.verify(() -> assertTrue(source.handlersSet(), "the pipe reads through its handlers"));
+      source.emit("ab").compose(x -> source.end());
+    }));
+    piped.onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+      assertTrue(source.handlersCleared(), "the pipe has ended: its handlers are cleared");
       testContext.completeNow();
     })));
   }
@@ -1341,6 +1390,39 @@ class StreamingUploadStubTest {
   }
 
   // --- helpers -------------------------------------------------------------------------------------
+
+  /** A destination that takes every write at once. */
+  private static final class Sink implements WriteStream<Buffer> {
+    @Override
+    public WriteStream<Buffer> exceptionHandler(Handler<Throwable> handler) {
+      return this;
+    }
+
+    @Override
+    public Future<Void> write(Buffer data) {
+      return Future.succeededFuture();
+    }
+
+    @Override
+    public Future<Void> end() {
+      return Future.succeededFuture();
+    }
+
+    @Override
+    public WriteStream<Buffer> setWriteQueueMaxSize(int maxSize) {
+      return this;
+    }
+
+    @Override
+    public boolean writeQueueFull() {
+      return false;
+    }
+
+    @Override
+    public WriteStream<Buffer> drainHandler(Handler<Void> handler) {
+      return this;
+    }
+  }
 
   /** A temporary file with {@code content}, deleted when the JVM exits. */
   private Future<String> tempFile(String content) {

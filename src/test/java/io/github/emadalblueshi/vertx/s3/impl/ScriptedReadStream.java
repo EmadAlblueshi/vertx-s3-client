@@ -80,6 +80,16 @@ final class ScriptedReadStream implements ReadStream<Buffer> {
     return handlerSet;
   }
 
+  /** Whether the handler, the end handler and the exception handler are all set now. */
+  boolean handlersSet() {
+    return handler != null && endHandler != null && exceptionHandler != null;
+  }
+
+  /** Whether the handler, the end handler and the exception handler are all cleared now. */
+  boolean handlersCleared() {
+    return handler == null && endHandler == null && exceptionHandler == null;
+  }
+
   /** Completes when the source is next paused (at once if it is paused now). */
   synchronized Future<Void> whenPaused() {
     if (paused) {

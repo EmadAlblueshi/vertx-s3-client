@@ -71,6 +71,10 @@ receives it on the stream's context, after `cancel()` returns, on every kind of 
 created, if the verticle creating the client is already undeployed, or if the client is created
 outside the verticles of a `Vertx` that has started closing. On a closed `Vertx`, it used to throw
 Vert.x's `RejectedExecutionException`.
+* *Fixed: calls that threw on a client whose `Vertx` is closed.* `listBuckets`, `listObjects`,
+`copyObject` and `close()` no longer throw Vert.x's `RejectedExecutionException` there: like every
+other method, each returns a `Future` that has already completed. Its listeners still can't run with
+a default `Vertx`, so don't use a client after its `Vertx` is closed (see the manual's "Closing").
 * *Memory headroom:* "Running in Kubernetes" now asks for at least 768 MiB between the heap's
 maximum and the container's limit, where it asked for 512 MiB, from the peak measured in
 `1.0.0-RC.2`'s soak test.

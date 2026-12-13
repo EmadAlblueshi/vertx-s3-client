@@ -185,8 +185,17 @@ final class ContextSupport {
       this.context = context;
     }
 
-    /** A Future completed on the caller's context with the outcome of {@code future}, wherever that completes. */
+    /**
+     * A Future completed on the caller's context with the outcome of {@code future}, wherever that
+     * completes. An already-completed {@code future} gives an already-completed Future at once,
+     * with no listener on {@code future}: one would run on its context, which a closed
+     * {@code Vertx} may reject at once.
+     */
     <T> Future<T> bind(Future<T> future) {
+      if (future.isComplete()) {
+        return future.succeeded() ? context.succeededFuture(future.result())
+          : context.failedFuture(future.cause());
+      }
       PromiseInternal<T> promise = context.promise();
       future.onComplete(promise);
       return promise.future();

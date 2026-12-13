@@ -99,10 +99,12 @@ In this library:
 9. Waits on the network: bounded by `HttpClientOptions.setIdleTimeout`, which the README, the
    manual and the javadoc require in production.
 10. Exceptions, each a recorded known issue: Vert.x issue #6614 (a reset request can keep its
-    connection, and closing waits for it) and a full, bounded event-loop task queue (see
-    "Known issues").
-11. A client used after its `Vertx` is closed: the `S3Client` javadoc says "Don't use a client
-    after its `Vertx` is closed: Vert.x can no longer deliver results".
+    connection, and closing waits for it), a full, bounded event-loop task queue, and listeners
+    that can't run on a closed `Vertx` (see "Known issues").
+11. A client used after its `Vertx` is closed: each method returning a Future completes at once
+    and throws nothing, an operation's Future failed with "The S3 client is closed" and
+    `close()`'s succeeded (owner decision, 2026-12-13). With a default `Vertx`, their listeners
+    can't run (a known issue, see 10); the `S3Client` javadoc and the manual's "Closing" say so.
 12. `close()`, an undeploy or `Vertx.close()` while an object stream is open (paused or flowing).
 
 Enforced by:
@@ -175,19 +177,31 @@ Enforced by:
    `MultipartStubTest#listPartsStopsAfterTheMostPagesTenThousandPartsCanNeed`,
    `#listUploadsStopsAtTheLimit`, `#listPartsFailsWhenTheMarkerIsMissingOrDoesNotAdvance`,
    `#listUploadsFailsWhenTheMarkersAreMissingOrDoNotAdvance`.
-9. `TransportStubTest#streamedRequestResetWithBytesQueuedIsClosedByTheIdleTimeout`;
+9. `TransportStubTest#anUnansweredRequestFailsAtTheIdleTimeoutWithItsOutcome` (a server that
+   never answers: a GetObject, a PutObject and a CopyObject cut off by the idle timeout, the read
+   with a known outcome and each write the server read with an unknown one),
+   `#streamedRequestResetWithBytesQueuedIsClosedByTheIdleTimeout`;
    `StreamingUploadStubTest#closingTheClientReleasesTheConnectionOfAStalledUpload` (a reset
-   request's connection, closed by the idle timeout). **Gap**, to be closed by a stub test (owner
-   decision, 2026-12-13): a server that never answers, the request cut off by the idle timeout,
-   and the outcome then reported, for a read and for a write that was sent.
+   request's connection, closed by the idle timeout).
 10. The reproducer of #6614, kept outside the repository; the stalled-server tests set a 1 s idle
     timeout. The bounded queue: read in the sources, not reproduced (owner decision, 2026-12-13).
-11. **Gap**, to be closed after a probe on all four caller kinds (owner decision, 2026-12-13): if
-    every Future completes, a test, and the javadoc's "Don't use a client after its `Vertx` is
-    closed" goes; otherwise a known issue (an exception to R1) with its test.
-12. **Gap**, to be closed by a test (owner decision, 2026-12-13): `close()`, an undeploy and
-    `Vertx.close()` with an object stream open, whose failure is delivered once and whose
-    connection is released.
+    A closed `Vertx`: the tests of 11.
+11. `S3ClientImplLifecycleTest#aClientOfAClosedVertxCompletesEveryCallAtOnceOnANonVertxThread`,
+    `#aClientOfAClosedVertxCompletesEveryCallAtOnceOnAnEventLoop`,
+    `#aClientOfAClosedVertxCompletesEveryCallAtOnceOnAWorker`,
+    `#aClientOfAClosedVertxCompletesEveryCallAtOnceOnAVirtualThread` (every public async method,
+    which `#theTestsCallEveryPublicAsyncMethod` counts; each listener rejected, the known issue);
+    `ContextSupportTest#bindingACompletedFutureAddsNoListenerAndStaysOnTheCallersContext`. On the
+    code before the fix (owner decision, 2026-12-13), the four caller-kind tests fail on exactly
+    the five calls that threw, `listBuckets`, `listObjects`, both `copyObject` overloads and
+    `close()`, and the `bind` test fails, as `bind` threw (checked 2026-12-13).
+12. `TransportStubTest#closingTheClientFailsAnOpenObjectStreamOnceAndClosesItsConnection`,
+    `#undeployFailsAnOpenObjectStreamOnceOnAnEventLoop`,
+    `#undeployFailsAnOpenObjectStreamOnceOnAWorker`,
+    `#undeployFailsAnOpenObjectStreamOnceOnAVirtualThread`,
+    `#closingVertxFailsAnOpenObjectStreamOnceAndClosesItsConnection`, each with the stream paused
+    and flowing: one failure, an `S3ClientException` with a known outcome, and the stub sees the
+    connection close.
 
 ### R2. Every failure tells the truth
 Every failure tells the truth: not stored, stored or unknown, never confused; distinguishable
@@ -272,10 +286,9 @@ Enforced by:
    `S3ClientObjectTestBase#aSuffixRangeOnAnEmptyObject`,
    `#getObjectOverTheLimitPointsToGetObjectStream`,
    `#listObjectsDecodesSpecialCharacterKeysAndPrefixes`.
-7. **Gap**, to be closed by a stub test (owner decision, 2026-12-13): a `502`, `503` and `504`
-   without an S3 error code after a write.
-   `TransportStubTest#proxyHtmlPageBecomesServiceExceptionWithStatus` checks the mapping, not the
-   outcome.
+7. `TransportStubTest#aProxyErrorAfterAWriteIsAServiceExceptionWithoutAnErrorCode` (every write,
+   with each status, once the stub has read the request): an `S3ServiceException` with that status
+   and no error code. What the docs say of it is checked by review, as in 5.
 8. Nothing: a documented limit, not a gap (owner decision, 2026-12-13). Over plain HTTP the
    server checks each range against the SHA-256 it was signed with, so a range changed after it
    was hashed is rejected (not tested); over HTTPS nothing notices.
@@ -296,11 +309,13 @@ In this library:
    while a full part waits, left paused and unread when the upload doesn't start.
 4. File handles: every `AsyncFile` that `putFile` opens is closed on every path.
 5. Pooled buffers: none leaked; a streamed part's buffers are dropped once written.
-6. Timers: the close grace is cancelled once the aborts finish.
+6. Timers: the close grace is cancelled once the aborts finish; otherwise it fires once, after
+   `S3ClientImpl.CLOSE_GRACE_MILLIS`.
 7. Handlers: the library's handlers on responses and requests go with them; before a cancel or a
    reset it sets a no-op exception handler, so nothing is logged.
-8. Handlers the upload sets on the caller's source stay set after the upload ends or fails: a
-   source resumed after a failure drains into the finished upload, which ignores it.
+8. Handlers the upload sets on the caller's source: cleared once the upload ends or fails, as a
+   Vert.x pipe clears its source's, each setter's failure ignored (owner decision, 2026-12-13), so
+   a source resumed afterwards no longer feeds the upload.
 9. Server-side state: every multipart upload the library creates is completed or aborted, on
    every failure path, `close()`, an undeploy and `Vertx.close()`. Documented limits: an abort
    that fails or outlasts the close grace, and a CreateMultipartUpload whose response is lost,
@@ -336,15 +351,25 @@ Enforced by:
    (`PackagePolicyTest#testClassesThatRunVertxAreLeakChecked`; control
    `NettyLeakCheckTest#aBufferLeakedOnPurposeIsReported`); the soak's leak reports;
    `StreamingUploadMemoryTest` (2 tests).
-6. **Gap**, to be closed by a test through the public API if the timer can be observed there,
-   otherwise recorded as bounded and harmless, with the evidence (owner decision, 2026-12-13).
+6. Nothing: recorded as bounded and harmless, not a gap, since no public API observes the timer
+   (owner decision, 2026-12-13). In Vert.x 5.2.4, `Vertx.timer` schedules a Netty task on the
+   event loop of the current context (`ContextInternal.timer`), and `Timer.cancel()` cancels it,
+   which removes it from the event loop's queue (Netty 4.2.22). Vert.x's metrics SPI
+   (`VertxMetrics`) has no timer hook, and Netty's `SingleThreadEventExecutor.pendingTasks()`
+   doesn't count scheduled tasks. Bounded: `S3ClientImpl.abortAll` cancels it once every abort
+   has finished; otherwise it fires once, after `CLOSE_GRACE_MILLIS` (10 s), and ends the wait.
+   Harmless: it holds only its listener, which completes the close's promise (`tryComplete`, a
+   no-op once the aborts have finished), and it never holds `Vertx.close()`: Netty's event-loop
+   shutdown cancels scheduled tasks (`SingleThreadEventExecutor.confirmShutdown`).
 7. `TransportStubTest#abandoningABodyOnItsAnnouncedLengthLogsNothing`,
    `#abandoningABodyAtTheLimitLogsNothing`, `#truncatingAnErrorBodyLogsNothing`,
    `#cancellingAnObjectStreamLogsNothing`, `#rejectingAResponseLogsNothing`, with the control
    `#captureSeesVertxLogTheResetOfAResponseWithoutHandlers`.
-8. **Gap**, to be closed by a root fix (owner decision, 2026-12-13): `putObject(ReadStream)` clears
-   the handlers it set on the caller's stream once the upload ends or fails, as Vert.x's pipe does
-   (to be checked in its 5.2.4 source), with a test and a control.
+8. `StreamingUploadStubTest#anUploadClearsTheHandlersItSetOnItsSourceOnceItSucceeds` (set while
+   the upload runs, cleared once it ends), `#aFailedUploadClearsTheHandlersItSetOnItsSource`;
+   without the fix, both fail (checked 2026-12-13). The control
+   `#vertxPipeClearsItsSourceHandlersOnceItEnds` checks the same of Vert.x's pipe, whose 5.2.4
+   `PipeImpl` clears its source's handlers once it ends.
 9. `StreamingUploadStubTest` (every `…Aborts…` test, the undeploy and `Vertx.close()` tests,
    `#partFailureAbortsAndAFailedAbortIsAttached`,
    `#anUnansweredAbortHoldsTheCloseForTheGraceAtMost`,
@@ -1009,6 +1034,8 @@ Order rationale: options come before the transport, which consumes them (endpoin
 ### Phase 2 — findings
 - **Backend difference: key segments.** Silo (like MinIO) rejects keys with empty, `.` or `..` segments (`a//b`, `a/./b`, `a/../b`) with `XMinioInvalidObjectName` / `XMinioInvalidResourceName`. They are valid on AWS. That the signer doesn't normalize paths is therefore unit-tested only (`S3SignatureV4Test`), not checked against Silo. Re-check with an external backend (step 7: `dotSegmentKeys` in the external object suite).
 - **A client can't be used after its `Vertx` is closed** (step 4). The close hook closes it, but Vert.x can no longer deliver Future callbacks on a closed instance (`RejectedExecutionException: event executor terminated`), and that applies to every Vert.x client. Documented on `S3Client`; tested via the package-private `S3ClientImpl.isClosed()`.
+  *(Recorded as a known issue on 2026-12-13, by owner decision, after a probe on all four caller
+  kinds; see "Known issues".)*
 - **Virtual-hosted-style addressing is unit-tested only** (step 4). It needs a DNS endpoint (`bucket.host`), and `create()` rejects IP/localhost endpoints for it. Verify end to end with the step 7 external profile and `S3_PATH_STYLE=false`.
 - **`encoding-type=url` encodes keys form-style.** A space comes back as `+` (verified against Silo). In step 8, ListObjectsV2 key decoding must treat `+` as a space.
 
@@ -2537,6 +2564,34 @@ part uploads. Design decisions (owner, 2026-11-22):
     application's choice. So there is no reproducer and no upstream report.
   - Removal: none while the library completes context-bound promises across threads (owner
     decision, 2026-12-13).
+- **Listeners can't run on a closed `Vertx`** (Vert.x 5.2.4 behavior, recorded on 2026-12-13 by
+  owner decision; R1). Every Future the client returns is bound to a context of its `Vertx`
+  (Vert.x rules 2 and 3); with a default `Vertx`, an event-loop context. Once that `Vertx` is
+  closed, it runs nothing there: adding a listener to such a Future throws
+  `RejectedExecutionException` ("event executor terminated") at once, so no listener runs. With
+  an `EventExecutorProvider`, the context of a non-Vert.x caller it supplies an executor for runs
+  on that executor instead, which `Vertx.close()` doesn't shut down; that case is untested.
+  - Shown by the tests of R1, case 11, on all four caller kinds. Read in the 5.2.4 sources:
+    `Vertx.close()` completes once its event loops have terminated
+    (`eventLoopGroup.shutdownGracefully` in `VertxImpl`), and `FutureBase.emitResult` hands a
+    listener to `ContextInternal.execute`, which a terminated event loop rejects.
+  - In the library: no workaround; a context-less Future would break rule 3. Each method
+    returning a Future still completes at once and throws nothing (owner decision, 2026-12-13):
+    an operation's Future has failed with "The S3 client is closed" (an `S3ClientException`
+    whose outcome is known: nothing was sent), and `close()`'s has succeeded, so `isComplete()`,
+    `succeeded()` and `cause()` can be read. `S3ClientImpl` composes inside the operation
+    `S3ClientImpl.call` runs, never on the Future it returns, and `ContextSupport.Caller.bind`
+    returns the outcome of a Future that has already completed, bound to the caller's context,
+    without adding a listener to it. Before, five calls threw that exception themselves, against
+    Vert.x rule 8: `listBuckets`, `listObjects` and both `copyObject` overloads, which composed on
+    the Future `call` returns, and `close()`, whose `bind` added a listener to a completed Future.
+    The `S3Client` javadoc and the manual's "Closing" say not to use a client after its `Vertx`
+    is closed, and what its Futures do then; the README's changes in `1.0.0-RC.3` name the calls
+    that no longer throw; AGENTS.md records the issue next to the other two.
+  - Upstream: not a bug. A closed `Vertx` has terminated its event loops, for every Vert.x client
+    alike, so there is no upstream report.
+  - Removal: none while every Future the client returns is bound to a context of its `Vertx`
+    (owner decision, 2026-12-13).
 
 ### Fixed known issues
 - **Undeploy and `Vertx.close()` could leave multipart uploads on the server** (found 2026-12-04;
