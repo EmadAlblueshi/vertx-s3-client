@@ -823,7 +823,11 @@ Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, any public API chang
   new connection for hours, although the GC would reclaim it all under pressure. Thresholds change
   only with the owner's approval. If main code changes after the owner's 8-hour run, it runs again.
   The workload copies into a second bucket (owner decision, 2026-12-04), and checkpoints count the
-  leftover objects in both buckets.
+  leftover objects in both buckets. Each range form, with clamped ends, is an operation of its own
+  that checks all five properties and the body against the stored object, and a range is
+  cancelled at its first chunk, then read again on the same client. Every `S3ClientException` the
+  soak expects must report `isOutcomeUnknown()` `false`, and a failure whose outcome is unknown is
+  never expected (owner decisions, 2026-12-11 and 2026-12-12).
 - XML tests cover escaping and rejection of DTD/external-entity payloads.
 - No `*Blocking` calls on event-loop threads in tests. Tests are independent (no ordering, no
   shared static client state across test classes).

@@ -31,6 +31,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import io.github.emadalblueshi.vertx.s3.NettyLeakCheck;
 import io.github.emadalblueshi.vertx.s3.NettyLeaks;
 import io.github.emadalblueshi.vertx.s3.S3Client;
+import io.github.emadalblueshi.vertx.s3.S3ClientException;
 import io.github.emadalblueshi.vertx.s3.S3ClientOptions;
 import io.github.emadalblueshi.vertx.s3.S3Credentials;
 import io.github.emadalblueshi.vertx.s3.S3ListObjectsOptions;
@@ -387,12 +388,21 @@ class S3ClientSoakTest {
     }
   }
 
+  /**
+   * A failure and its causes, for the report. An S3ClientException whose outcome is unknown says
+   * so: the soak expects none.
+   */
   private static String describe(Throwable error) {
-    StringBuilder text = new StringBuilder(String.valueOf(error));
+    StringBuilder text = new StringBuilder(describeOne(error));
     for (Throwable cause = error.getCause(); cause != null && text.length() < 2000; cause = cause.getCause()) {
-      text.append(" <- ").append(cause);
+      text.append(" <- ").append(describeOne(cause));
     }
     return text.toString();
+  }
+
+  private static String describeOne(Throwable error) {
+    boolean unknown = error instanceof S3ClientException && ((S3ClientException) error).isOutcomeUnknown();
+    return unknown ? error + " (outcome unknown)" : String.valueOf(error);
   }
 
   /**

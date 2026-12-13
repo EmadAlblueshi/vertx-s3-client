@@ -1875,6 +1875,28 @@ part uploads. Design decisions (owner, 2026-11-22):
       one on the paused stream right after the head. The test waited for the failure and the
       cancel in either order until the fix (see the known bug on `cancel()` below), and now
       expects the one order.
+  - Done on 2026-12-12 (step 8 below): the soak reads each range form as an operation of its own,
+    checking all five properties, the length and the body, byte for byte, against the stored
+    object: `first-last` within the object (the former ranged download, weight 6), and `first-`,
+    `-suffix` and a clamped end, a last byte past the end or a suffix longer than the object
+    (weight 2 each). Its `cancel mid-range` operation (weight 2) cancels a 1 MiB range at its
+    first chunk, expects the cancellation after `cancel()` returns and the cancel to complete, then
+    reads the range again on the same client, the one every worker shares: a cancelled read that
+    kept its connection would show at the next checkpoint as a request in flight. Every
+    `S3ClientException` the soak expects (a cancel, a read over the cap, an invalid key) must
+    report `isOutcomeUnknown()` `false`, and an operation that meets a failure whose outcome is
+    unknown, a suppressed one included, fails as unexpected; the report marks such a failure. The
+    weights add up to 110 (102 before), the thresholds don't change, and the report has a row for
+    each new operation.
+    - A 15-minute run on Vert.x 5.2.4, Netty 4.2.22.Final and Temurin 25.0.5.1+2, with the
+      documented command, passed: 103,225 operations, 11,421 of them ranged reads in the four
+      forms and 1,969 cancels mid-range, none with an unexpected outcome; 14 checkpoints judged
+      after 2 minutes of warm-up, no violation. Live heap 49.1 MiB at the baseline and 49.4 MiB at
+      the end; Netty direct memory 13.2 and 13.7 MiB (13.2 to 36.8 MiB in the samples under load);
+      JVM direct buffers 0.0 MiB; 64 threads; at most 16 sockets under load and 15 connections at
+      a checkpoint; nothing waiting or in flight, and no `CLOSE_WAIT`, open upload, leftover
+      object or leak report; nothing left after closing. Resident memory peaked at 903 MiB in the
+      samples, at 4 minutes.
 - **Failure messages that can't echo an external backend's configuration** (owner decision,
   2026-12-12): before the owner runs the External suites, no failure message in a suite that can
   run against an external backend, or in a helper such a suite uses, quotes a response body, a

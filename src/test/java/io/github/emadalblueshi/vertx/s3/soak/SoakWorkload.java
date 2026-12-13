@@ -12,6 +12,8 @@ import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import io.github.emadalblueshi.vertx.s3.S3Client;
 import io.github.emadalblueshi.vertx.s3.S3ClientException;
@@ -19,6 +21,7 @@ import io.github.emadalblueshi.vertx.s3.S3CompletedPart;
 import io.github.emadalblueshi.vertx.s3.S3CopyObjectOptions;
 import io.github.emadalblueshi.vertx.s3.S3ListObjectsOptions;
 import io.github.emadalblueshi.vertx.s3.S3MetadataDirective;
+import io.github.emadalblueshi.vertx.s3.S3ObjectMetadata;
 import io.github.emadalblueshi.vertx.s3.S3ObjectStream;
 import io.github.emadalblueshi.vertx.s3.S3PresignPutOptions;
 import io.github.emadalblueshi.vertx.s3.S3PresignUploadPartOptions;
@@ -39,20 +42,25 @@ import io.vertx.core.streams.ReadStream;
 
 /**
  * The soak's operations, picked by weight. Each verifies its outcome (digests, sizes, statuses,
- * error types) and fails on anything unexpected; an expected error is a success. Every object a
- * worker creates, a copy in the second bucket included, is deleted, and every multipart upload is
- * completed or aborted, by the same operation.
+ * error types) and fails on anything unexpected; an expected error is a success. An expected
+ * {@link S3ClientException} must report a known outcome, and a failure whose outcome is unknown is
+ * never expected. Every object a worker creates, a copy in the second bucket included, is deleted,
+ * and every multipart upload is completed or aborted, by the same operation.
  */
 final class SoakWorkload {
 
   enum Op {
     BUFFERED("buffered round trip", 20),
     STREAM_DOWNLOAD("streamed download", 12),
-    RANGED("ranged download", 6),
+    RANGED("ranged download, first-last", 6),
+    RANGED_FROM("ranged download, first-", 2),
+    RANGED_SUFFIX("ranged download, -suffix", 2),
+    RANGED_CLAMPED("ranged download, clamped end", 2),
     STREAM_UPLOAD("streamed upload", 8),
     FILE_UPLOAD("file upload", 4),
     PRESIGNED("presigned", 14),
     CANCEL("cancel", 8),
+    CANCEL_RANGE("cancel mid-range", 2),
     LISTING("listing", 8),
     ERRORS("expected error", 10),
     MULTIPART("multipart lifecycle", 4),
@@ -148,7 +156,10 @@ final class SoakWorkload {
       case STREAM_DOWNLOAD:
         return streamDownload(dice);
       case RANGED:
-        return ranged(dice);
+      case RANGED_FROM:
+      case RANGED_SUFFIX:
+      case RANGED_CLAMPED:
+        return ranged(op, dice);
       case STREAM_UPLOAD:
         return streamUpload(key, STREAMED_SIZES[dice.nextInt(STREAMED_SIZES.length)]);
       case FILE_UPLOAD:
@@ -157,6 +168,8 @@ final class SoakWorkload {
         return presigned(key, dice);
       case CANCEL:
         return dice.nextInt(10) < 6 ? cancelDownload() : failingUpload(key);
+      case CANCEL_RANGE:
+        return cancelRange(dice);
       case LISTING:
         return listing(dice);
       case ERRORS:
@@ -216,15 +229,49 @@ final class SoakWorkload {
     return client.getObjectStream(bucket, FIXTURES + size).compose(stream -> consume(stream, size, slow));
   }
 
-  private Future<Long> ranged(Random dice) {
-    int size = FIXTURE_SIZES[1 + dice.nextInt(2)];
-    int start = dice.nextInt(size);
-    int end = start + dice.nextInt(Math.min(MIB, size - start));
-    return client.getObjectStream(bucket, FIXTURES + size, "bytes=" + start + "-" + end)
-      .compose(stream -> collect(stream))
-      .compose(bytes -> check(bytes.equals(Buffer.buffer(Arrays.copyOfRange(random, start, end + 1))),
-        "range " + start + "-" + end + " returned other bytes"))
-      .map((long) end - start + 1);
+  /**
+   * A range of a fixture in one of the forms S3 defines: {@code first-last} within the object,
+   * {@code first-}, {@code -suffix}, or a range whose end S3 clamps to the object, a last byte past
+   * the end or a suffix longer than the object, which reads all of a 1 KiB or 4 MiB fixture. The
+   * others read at most 1 MiB. {@link #readRange} checks the metadata and the body.
+   */
+  private Future<Long> ranged(Op op, Random dice) {
+    int size;
+    int first;
+    int last;
+    String range;
+    switch (op) {
+      case RANGED:
+        size = FIXTURE_SIZES[1 + dice.nextInt(2)];
+        first = dice.nextInt(size);
+        last = first + dice.nextInt(Math.min(MIB, size - first));
+        range = "bytes=" + first + "-" + last;
+        break;
+      case RANGED_FROM:
+        size = FIXTURE_SIZES[dice.nextInt(FIXTURE_SIZES.length)];
+        first = size - 1 - dice.nextInt(Math.min(MIB, size));
+        last = size - 1;
+        range = "bytes=" + first + "-";
+        break;
+      case RANGED_SUFFIX:
+        size = FIXTURE_SIZES[dice.nextInt(FIXTURE_SIZES.length)];
+        first = size - 1 - dice.nextInt(Math.min(MIB, size));
+        last = size - 1;
+        range = "bytes=-" + (size - first);
+        break;
+      default:
+        size = FIXTURE_SIZES[dice.nextInt(2)];
+        last = size - 1;
+        if (dice.nextBoolean()) {
+          first = size - 1 - dice.nextInt(Math.min(MIB, size));
+          range = "bytes=" + first + "-" + (size + dice.nextInt(MIB));
+        } else {
+          first = 0;
+          range = "bytes=-" + (size + 1 + dice.nextInt(MIB));
+        }
+    }
+    return client.getObjectStream(bucket, FIXTURES + size, range)
+      .compose(stream -> readRange(stream, range, first, last, size));
   }
 
   private Future<Long> streamUpload(String key, int size) {
@@ -282,13 +329,16 @@ final class SoakWorkload {
             List.of(new S3CompletedPart(1, r1.etag), new S3CompletedPart(2, r2.etag))))));
   }
 
-  /** A 24 MiB object stream cancelled after its first chunk: it fails with an S3ClientException. */
+  /**
+   * A 24 MiB object stream cancelled after its first chunk: it fails with an S3ClientException
+   * whose outcome is known.
+   */
   private Future<Long> cancelDownload() {
     return client.getObjectStream(bucket, FIXTURES + 24 * MIB).compose(stream -> {
       Promise<Long> done = Promise.promise();
       boolean[] cancelled = {false};
       stream.exceptionHandler(e -> {
-        if (e instanceof S3ClientException) {
+        if (e instanceof S3ClientException && unknownOutcome(e) == null) {
           done.tryComplete(0L);
         } else {
           done.tryFail(e);
@@ -306,6 +356,56 @@ final class SoakWorkload {
     });
   }
 
+  /**
+   * A 1 MiB range of a 4 MiB or 24 MiB fixture cancelled at its first chunk, on the client every
+   * worker shares: the stream fails with an S3ClientException whose outcome is known, after
+   * {@code cancel()} has returned, and the cancel completes. Then the client reads the range again,
+   * whole ({@link #readRange}). A cancelled read that kept its connection would show at the next
+   * checkpoint, as a request in flight.
+   */
+  private Future<Long> cancelRange(Random dice) {
+    int size = FIXTURE_SIZES[1 + dice.nextInt(2)];
+    int first = dice.nextInt(size - MIB + 1);
+    int last = first + MIB - 1;
+    String range = "bytes=" + first + "-" + last;
+    return client.getObjectStream(bucket, FIXTURES + size, range)
+      .compose(stream -> {
+        String problem = rangeProblem(stream.metadata(), first, last, size);
+        return problem == null ? cancelAtFirstChunk(stream) : rejectRange(stream, range, problem);
+      })
+      .compose(cancellation -> expectFailure(Future.failedFuture(cancellation), S3ClientException.class, 0))
+      .compose(v -> client.getObjectStream(bucket, FIXTURES + size, range))
+      .compose(stream -> readRange(stream, range, first, last, size));
+  }
+
+  /**
+   * Cancels {@code stream} at its first chunk. The result is the failure its exception handler then
+   * gets, once the cancel has completed; a failure before the cancel or inside {@code cancel()}, or
+   * an end, fails it.
+   */
+  private static Future<Throwable> cancelAtFirstChunk(S3ObjectStream stream) {
+    Promise<Throwable> failed = Promise.promise();
+    AtomicBoolean cancelling = new AtomicBoolean();
+    AtomicReference<Future<Void>> cancelled = new AtomicReference<>();
+    stream.exceptionHandler(failure -> {
+      if (!cancelling.get()) {
+        failed.tryFail(failure);
+      } else if (cancelled.get() == null) {
+        failed.tryFail(new AssertionError("the cancellation was delivered inside cancel()"));
+      } else {
+        failed.tryComplete(failure);
+      }
+    });
+    stream.endHandler(v -> failed.tryFail(new AssertionError("a cancelled range ended")));
+    stream.handler(chunk -> {
+      if (!cancelling.getAndSet(true)) {
+        cancelled.set(stream.cancel());
+      }
+    });
+    stream.resume();
+    return failed.future().compose(failure -> cancelled.get().map(failure));
+  }
+
   /** A streamed upload whose source fails after 9 MiB, i.e. during the multipart upload: it must be aborted. */
   private Future<Long> failingUpload(String key) {
     return openFile(24 * MIB).compose(file -> client.putObject(bucket, key, new FailingStream(file, 9L * MIB))
@@ -313,6 +413,11 @@ final class SoakWorkload {
         Future<Void> closed = file.close();
         if (outcome.succeeded()) {
           return closed.compose(v -> Future.failedFuture(new AssertionError("an upload whose source failed succeeded")));
+        }
+        S3ClientException unknown = unknownOutcome(outcome.cause());
+        if (unknown != null) {
+          return closed.compose(v -> Future.failedFuture(new AssertionError(
+            "an upload whose source failed met a failure whose outcome is unknown: " + unknown)));
         }
         for (Throwable cause = outcome.cause(); cause != null; cause = cause.getCause()) {
           if (SOURCE_FAILURE.equals(cause.getMessage())) {
@@ -399,14 +504,59 @@ final class SoakWorkload {
     return done.future();
   }
 
-  private Future<Buffer> collect(S3ObjectStream stream) {
-    Promise<Buffer> done = Promise.promise();
-    Buffer bytes = Buffer.buffer();
+  /**
+   * Reads bytes {@code first} to {@code last} of a fixture of {@code size} bytes, which
+   * {@code range} asked for. The metadata must give a 206 with that range, the size, its length
+   * and {@code Accept-Ranges: bytes}, and the body must match the stored object, byte for byte, as
+   * it arrives; the stream is cancelled at the first difference. The result is the body's length.
+   */
+  private Future<Long> readRange(S3ObjectStream stream, String range, int first, int last, int size) {
+    String problem = rangeProblem(stream.metadata(), first, last, size);
+    if (problem != null) {
+      return rejectRange(stream, range, problem);
+    }
+    int length = last - first + 1;
+    Promise<Long> done = Promise.promise();
+    int[] read = {0};
     stream.exceptionHandler(done::tryFail);
-    stream.endHandler(v -> done.tryComplete(bytes));
-    stream.handler(bytes::appendBuffer);
+    stream.endHandler(v -> {
+      if (read[0] == length) {
+        done.tryComplete((long) length);
+      } else {
+        done.tryFail(new AssertionError(range + " returned " + read[0] + " bytes, expected " + length));
+      }
+    });
+    stream.handler(chunk -> {
+      byte[] bytes = chunk.getBytes();
+      int at = first + read[0];
+      if (read[0] + bytes.length > length || !Arrays.equals(bytes, 0, bytes.length, random, at, at + bytes.length)) {
+        done.tryFail(new AssertionError(range + " returned other bytes than the object's, from byte " + at));
+        stream.cancel();
+      } else {
+        read[0] += bytes.length;
+      }
+    });
     stream.resume();
     return done.future();
+  }
+
+  /**
+   * What's wrong with a read's metadata for bytes {@code first} to {@code last} of an object of
+   * {@code size} bytes, or null.
+   */
+  private static String rangeProblem(S3ObjectMetadata metadata, int first, int last, int size) {
+    boolean expected = metadata.getStatusCode() == 206 && metadata.getRangeStart() == first
+      && metadata.getRangeEnd() == last && metadata.getObjectSize() == size
+      && metadata.getContentLength() == last - first + 1 && "bytes".equals(metadata.getAcceptRanges());
+    return expected ? null : "status " + metadata.getStatusCode() + ", range " + metadata.getRangeStart() + "-"
+      + metadata.getRangeEnd() + " of " + metadata.getObjectSize() + ", length " + metadata.getContentLength()
+      + ", Accept-Ranges " + metadata.getAcceptRanges() + "; expected 206, " + first + "-" + last + " of " + size
+      + ", length " + (last - first + 1) + ", bytes";
+  }
+
+  /** Cancels a stream whose metadata is wrong, then fails with what's wrong. */
+  private static <T> Future<T> rejectRange(S3ObjectStream stream, String range, String problem) {
+    return stream.cancel().transform(v -> Future.failedFuture(new AssertionError(range + ": " + problem)));
   }
 
   private Future<AsyncFile> openFile(int size) {
@@ -430,18 +580,47 @@ final class SoakWorkload {
     return condition ? Future.succeededFuture(0L) : Future.failedFuture(new AssertionError(otherwise));
   }
 
+  /**
+   * Expects {@code operation} to fail with {@code type} and, unless it's 0, {@code status}. A
+   * failure whose outcome is unknown, or that carries one, is never expected.
+   */
   private static Future<Long> expectFailure(Future<?> operation, Class<? extends Throwable> type, int status) {
     return operation.transform(outcome -> {
       if (outcome.succeeded()) {
         return Future.failedFuture(new AssertionError("expected a " + type.getSimpleName() + ", got a success"));
       }
       Throwable error = outcome.cause();
-      boolean matches = type.isInstance(error)
+      S3ClientException unknown = unknownOutcome(error);
+      boolean matches = unknown == null && type.isInstance(error)
         && (status == 0 || error instanceof S3ServiceException && ((S3ServiceException) error).getStatusCode() == status);
       return matches ? Future.succeededFuture(0L)
         : Future.failedFuture(new AssertionError("expected a " + type.getSimpleName() + (status == 0 ? "" : " " + status)
-          + ", got " + error));
+          + ", got " + error + (unknown == null ? "" : unknown == error ? ", whose outcome is unknown"
+            : ", with an S3ClientException whose outcome is unknown: " + unknown)));
     });
+  }
+
+  /**
+   * The first S3ClientException whose outcome is unknown in {@code error}, its causes and the
+   * failures suppressed in them, or null. The soak expects none: an operation that meets one fails.
+   */
+  private static S3ClientException unknownOutcome(Throwable error) {
+    return unknownOutcome(error, 0);
+  }
+
+  private static S3ClientException unknownOutcome(Throwable error, int depth) {
+    for (Throwable e = error; e != null && depth < 16; e = e.getCause(), depth++) {
+      if (e instanceof S3ClientException && ((S3ClientException) e).isOutcomeUnknown()) {
+        return (S3ClientException) e;
+      }
+      for (Throwable suppressed : e.getSuppressed()) {
+        S3ClientException found = unknownOutcome(suppressed, depth + 1);
+        if (found != null) {
+          return found;
+        }
+      }
+    }
+    return null;
   }
 
   private static String md5(Buffer body) {
