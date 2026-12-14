@@ -252,12 +252,13 @@ per upload; prefer it when the data is already in a file.
 Both forms send the ETag of the object, or of the multipart upload (`"…-N"`), as the result. If
 anything fails (the stream, the file, a part, the completion) or the client is closed during the
 upload, the multipart upload is aborted, so that no parts are left behind, and the future fails with
-the original cause: the stream's own exception if the stream failed. If the abort fails too, it is
-attached as suppressed, and the multipart upload stays on the server, where `listMultipartUploads`
-finds it. So does an upload whose CreateMultipartUpload response was lost: the server may have
-created it, but the client never got its id, so it can't abort it. Remove such uploads with
-`abortMultipartUpload` (see "Giving up and cleaning up"). An upload already completing when the
-client is closed may still finish (see "Closing").
+the original cause: the stream's own exception if the stream failed, or, if the file failed, an
+`S3ClientException` whose cause is the file's failure. If the abort fails too, it is attached as
+suppressed to the exception the future fails with, and the multipart upload stays on the server,
+where `listMultipartUploads` finds it. So does an upload whose CreateMultipartUpload response was
+lost: the server may have created it, but the client never got its id, so it can't abort it. Remove
+such uploads with `abortMultipartUpload` (see "Giving up and cleaning up"). An upload already
+completing when the client is closed may still finish (see "Closing").
 Over plain HTTP each part is signed with its SHA-256: streamed parts are hashed as they arrive, and
 file parts are read twice, once to hash them. Over HTTPS nothing is hashed (`UNSIGNED-PAYLOAD`).
 

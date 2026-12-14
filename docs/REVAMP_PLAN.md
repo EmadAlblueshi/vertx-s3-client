@@ -537,7 +537,8 @@ decisions, 2026-12-13); gates 7 and 8 keep their numbers.
 `1.0.0-RC.1` met gates 1 to 6 and was released on 2026-12-03 (see "Phase 6 — release checklist").
 Gate 6 rested on a local run of its code: the workflow hadn't run yet. `1.0.0-RC.2` met gates 1 to
 6, gate 6 through the `Ceph RGW` workflow on its release commit; it was tagged on 2026-12-11 and
-published on 2026-12-13.
+published on 2026-12-13. `1.0.0-RC.3` has met gates 6a to 6c: 6b on 2026-12-13, 6a and 6c on
+2026-12-14 (see "Phase 6 — release checklist").
 
 **Gates for `1.0.0`:**
 
@@ -581,6 +582,13 @@ first, verified with `mvn verify`, committed by the owner, decisions recorded he
 `1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
 `S3ClientException.isOutcomeUnknown()`, with its own soak (owner decisions, 2026-12-04 and
 2026-12-11). `1.0.0` then waits for gates 7 and 8.
+
+**After 1.0.0-RC.3:**
+- Adopting v3 of the rules, in the order recorded under "The rules for idiomatic Vert.x Java
+  libraries" in "Release sequence after 1.0.0-RC.1" (owner decision, 2026-12-14): the owner's copy
+  of v3 from the master copy of the rules, a report of every disagreement with it for the owner to
+  decide, the `VertxSupport` refactor as a step of its own, and the soak before the next release.
+  Nothing of v3 goes into `1.0.0-RC.3`.
 
 **After 1.0.0:**
 - An API compatibility check (japicmp or revapi) in CI.
@@ -2186,12 +2194,14 @@ part uploads. Design decisions (owner, 2026-11-22):
     registration may call the client's shutdown while the constructor still runs, on another
     thread: the shutdown waits for the constructor, through a promise completed when it ends
     either way, then closes what was created, with the event loops still running, since the
-    owner's close waits for it; the client is returned closed. If building the `Transport`, or
-    anything after the registration, fails, the client unregisters and rethrows the failure
-    unchanged, and a shutdown already started completes. Vert.x's own
-    `RejectedExecutionException` propagates unchanged, e.g. on a live `Vertx` whose bounded task
-    queue is full. A client created in a verticle's `stop()` during `Vertx.close()` still works:
-    its owner, that verticle's context, is still open. Internal API (owner decisions,
+    owner's close waits for it. `create` may return the client before its own shutdown starts, if
+    the owner's close hasn't reached the client yet (another resource's close can hold it), but
+    every operation fails with "The S3 client is closed" once its owner's close has started (R1,
+    case 4). If building the `Transport`, or anything after the registration, fails, the client
+    unregisters and rethrows the failure unchanged, and a shutdown already started completes.
+    Vert.x's own `RejectedExecutionException` propagates unchanged, e.g. on a live `Vertx` whose
+    bounded task queue is full. A client created in a verticle's `stop()` during `Vertx.close()`
+    still works: its owner, that verticle's context, is still open. Internal API (owner decisions,
     2026-12-12): the `ContextInternal.closeFuture()` of the context `Vertx.getOrCreateContext()`
     returns, compared by identity with `VertxInternal.closeFuture()`, only to choose the message.
   - The first design of 2026-12-12, reversed the same day (owner decision): it read whether the
@@ -2211,9 +2221,12 @@ part uploads. Design decisions (owner, 2026-11-22):
     three threading models, a client is created, sends a request and closes with its verticle's
     context. From the four callers, a `VertxWrapper` whose `createHttpClient` creates the
     `HttpClient`, then closes the real `Vertx`, and waits for that close to end if nothing holds
-    it (except on an event loop): the client's registration holds the close, the client is
-    returned closed, one `HttpClient` is created and closed, and Netty logs nothing; against the
-    first design (a scratch control), the wrapper waits, and the `HttpClient` is never closed.
+    it (except on an event loop): the client's registration holds the close, the client is closed
+    once that close has ended, one `HttpClient` is created and closed, and Netty logs nothing;
+    against the first design (a scratch control), the wrapper waits, and the `HttpClient` is never
+    closed. `create` may return a client before its own shutdown starts, if its owner's close
+    hasn't reached it yet (another resource's close can hold it), but every operation fails with
+    "The S3 client is closed" once its owner's close has started (step 12 below; R1, case 4).
     Options that Vert.x rejects only when it creates the `HttpClient` (an ALPN list without the
     client's HTTP version) make building the `Transport` fail after the registration: the client
     rethrows Vert.x's exception unchanged and is no longer registered, with no `HttpClient`
@@ -2473,6 +2486,19 @@ part uploads. Design decisions (owner, 2026-11-22):
     branch, unmarked rules, a docgen `examples` package, reference behavior, facts outside the
     library profile, executor exceptions, external profiles before a release candidate, and
     where a library's own wording of a principle goes.
+  - v3 is adopted in this order (owner decision, 2026-12-14):
+    1. The owner provides `docs/VERTX_LIBRARY_RULES.md` v3 from the master copy of the rules and
+       checks its hash; it is never edited here.
+    2. A report of every disagreement between this repository and v3, as for the first adoption;
+       the owner decides each one.
+    3. The `VertxSupport` refactor: `impl.VertxSupport` becomes the only class using Vert.x
+       internal APIs, for readability and so that a change in Vert.x's internal APIs touches one
+       class. It is a step of its own, with no change in behavior, verified by the existing tests
+       and the internal-API checks (see "Vert.x internal API policy" in AGENTS.md).
+    4. The soak before the next release covers it.
+
+    Until then this repository keeps its current copy, and nothing of v3 goes into `1.0.0-RC.3`.
+    That copy's SHA-256 is `b3aec7d5e3e83f96cff4350a6cd40d29f376eef819335821086d20a148bdbe51`.
   - Exceptions to the rules (owner decisions, 2026-12-13):
     - The `examples` package (the manual's snippets, compiled and not shipped) sits beside the
       API and `impl` packages, where §3 has "everything else ….impl".
@@ -2971,6 +2997,10 @@ the concrete steps.
   green on `master`. Its first run (#1) passed on 2026-12-03, on the commits after `1.0.0-RC.1`;
   `Ceph RGW` #3 (run 48823191923) passed on the release commit on 2026-12-11, before
   `v1.0.0-RC.2` was tagged (step 4).
+- [x] Gate 6a for `1.0.0-RC.3` (2026-12-14): the R1–R4 sections have no open gaps. Every case is
+  enforced by a test or recorded: as a known issue, as not a gap by owner decision (R2's case 8, a
+  documented limit, and R4's case 6), or, for R2's case 5 (what the docs say), as checked by
+  review.
 - [x] Gate 6b for `1.0.0-RC.3` (owner decisions, 2026-12-13): the report-only scan of §5 of the
   rules ran on 2026-12-13, over everything that section lists. Its findings in history are
   accepted as history:
@@ -2979,6 +3009,18 @@ the concrete steps.
   - CI run 44867634449 was deleted.
   - The commits that GitHub serves by SHA but no branch or tag reaches are left to a request to
     GitHub Support, which alone can remove them.
+- [x] Gate 6c for `1.0.0-RC.3` (2026-12-14): one independent review pass, by a fresh session, of
+  the changes since `1.0.0-RC.2`. Its four blockers were fixed in the commit "Fix the review's four
+  blockers and two wordings of the docs" (see step 12 of "`1.0.0-RC.3`, order of work"), with two
+  of its non-blockers: the `S3ObjectStream` connection wording (a stream whose whole body has
+  arrived has returned its connection) and the `isOutcomeUnknown()` wording for buffered requests
+  (sent once handed to the transport, whatever part of the body went out). The re-check passed:
+  the reviewer's four blocker probes pass at that commit. It found two wordings left over,
+  corrected in the commit that records this gate: the plan's account of `S3Client.create` while
+  its owner closes (a client may be returned before its own shutdown starts, but every operation
+  fails as closed once its owner's close has started), and the manual's account of a `putFile`
+  whose file fails (an `S3ClientException` whose cause is the file's failure, with a failed abort
+  attached as suppressed).
 - [ ] Gate 7 (required for `1.0.0`, not for the release candidates): run the external profile
   against a real S3-compatible production service, in both addressing styles:
   ```
