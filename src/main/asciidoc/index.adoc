@@ -52,7 +52,8 @@ and a local MinIO-compatible server:
 close the client: the verticle creating it is already undeployed, or the client is created outside
 the verticles of its `Vertx` once that `Vertx` has started closing. A verticle's `stop()` can still
 create a client, closed with the verticle. If the verticle creating the client, or else its `Vertx`,
-starts closing while the client is being created, `create` returns it already closed.
+starts closing while the client is being created, that close closes the client, and every operation
+fails with "The S3 client is closed", even before the close reaches the client.
 
 Payload signing isn't configurable. Over HTTPS, request bodies are sent as `UNSIGNED-PAYLOAD`:
 TLS protects them, and the signature still covers the method, path, query and headers. Over plain
@@ -278,7 +279,8 @@ otherwise as soon as the limit is crossed.
 an error such as `NoSuchKey` fails it before any data is streamed. On success you get an
 `S3ObjectStream`, a `ReadStream<Buffer>` with real backpressure that also carries the object's
 metadata. It is handed out *paused*, and its handlers run on the context that called
-`getObjectStream`.
+`getObjectStream`. `pipeTo`, a pipe, `collect` and `blockingStream()` resume it for you; Vert.x
+allows a blocking stream only on a non-Vert.x thread or a virtual thread.
 
 To save it to a file, open the file first, so that a failure to open it doesn't leave a stream
 behind that you would have to cancel:
@@ -318,9 +320,10 @@ A single byte range can be requested with an HTTP `Range` value (`bytes=0-99`, `
 {@link examples.Examples#getObjectRange}
 ----
 
-IMPORTANT: Until it ends, an object stream holds a pooled HTTP connection. Read it to the end or
-cancel it. A stream that is neither consumed nor cancelled keeps its connection until an idle
-timeout (see "Transport options") or the server closes it.
+IMPORTANT: While its body is still arriving, an object stream holds a pooled HTTP connection. Read
+it to the end or cancel it. A stream that is neither consumed nor cancelled keeps its connection
+until an idle timeout (see "Transport options") or the server closes it. Once the whole body has
+arrived, read or not, the connection is back in the pool, and the stream holds only what arrived.
 
 [source,$lang]
 ----
@@ -345,6 +348,9 @@ and what you hadn't read is discarded.
 ended it: the connection is closed.
 * *Cut off by the idle timeout* (see "Transport options"): the connection is closed, and the stream
 fails with an `S3ClientException`.
+* *Failed by closing the client*, undeploying the verticle that created it or closing its `Vertx`
+(see "Closing"): if the response is still arriving, the connection is closed; if all of it has
+arrived, the connection is already back in the pool.
 * *A rejected `206`* (see "Relaying ranges to HTTP clients"): `getObjectStream` fails with an
 `S3ClientException`, and the response is cancelled, as above.
 
@@ -729,16 +735,20 @@ document), and the request id to quote in support requests. Any other failure (c
 an unreadable response, an invalid argument, a closed client) is an `S3ClientException`.
 
 An `S3ClientException` tells whether the change an operation asked for may have been made:
-`isOutcomeUnknown()` is `true` only when a request that could change what is stored was sent, its
-whole body written, and its result wasn't read (the connection failed, an idle timeout expired or
-the client was closed before the response came, or the response was unreadable). Such requests are
-sent by `putObject` and `putFile` (their PutObject or CompleteMultipartUpload), `copyObject`,
-`deleteObject`, `createBucket`, `deleteBucket`, `createMultipartUpload`, `completeMultipartUpload`
-and `abortMultipartUpload`. It is `false` when nothing was stored: an argument check failed, or the
-client was closed before the operation started; the failure came before such a request was sent, or
-cut it off before its whole body was written, which a server can't store; the operation only reads
-(the get, head and list operations); or an upload from a stream or a file failed before its
-PutObject or CompleteMultipartUpload was sent, and its multipart upload, if any, was aborted.
+`isOutcomeUnknown()` is `true` only when a request that could change what is stored was sent and
+its result wasn't read (the connection failed, an idle timeout expired or the client was closed
+before the response came, or the response was unreadable). A request counts as sent once its whole
+body has been handed to the transport: a body held in a buffer at once, whatever part of it went
+out before the failure; one streamed from a stream or a file once its last bytes were written. Such
+requests are sent by `putObject` and `putFile` (their PutObject or CompleteMultipartUpload),
+`copyObject`, `deleteObject`, `createBucket`, `deleteBucket`, `createMultipartUpload`,
+`completeMultipartUpload` and `abortMultipartUpload`. It is `false` when nothing was stored: an
+argument check failed, or the client was closed before the operation started; the failure came
+before such a request was sent, which for a streamed body means before its last bytes were written,
+short of its `Content-Length`, so that a server can't store it; the operation only reads (the get,
+head and list operations); or an upload from a stream or a file failed before its PutObject or
+CompleteMultipartUpload was sent, and its multipart upload, if any, was aborted. An abort that
+failed is attached to the exception as suppressed.
 
 An `S3ServiceException` doesn't always mean that nothing changed: a `502`, `503` or `504` without
 an S3 error code may come from a proxy or load balancer while the request goes on. After a request
@@ -793,23 +803,32 @@ Presigned URLs are bearer tokens: never log them (see "Rules for presigned URLs"
 
 == Closing
 
-Closing the client releases its connections. Uploads in progress fail: their requests in flight are
-reset and their multipart uploads aborted. Closing waits at most 10 seconds for those aborts, and
-for an upload already completing, then closes the connections, which fails whatever still waits. A
-multipart upload whose abort didn't finish in time stays on the server, where
-`listMultipartUploads` finds it.
+Closing the client releases its connections. Operations started once the close has started fail
+with "The S3 client is closed", even one started from a listener that runs before `close()`
+returns. Uploads in progress fail: their requests in flight are reset and their multipart uploads
+aborted. Object streams that haven't ended, failed or been cancelled fail once, even one whose whole
+body has arrived, with an `S3ClientException` "The S3 client was closed during the download": their
+exception handlers receive it on their own contexts, and a pipe one of them feeds fails with it.
+Closing waits at most 10 seconds for those aborts and failures, and for an upload already
+completing, then closes the connections, which fails whatever still waits. A multipart upload whose
+abort didn't finish in time stays on the server, where `listMultipartUploads` finds it.
 
 A client created inside a verticle is closed when the verticle is undeployed, and any other client
-when its `Vertx` instance is closed, in the same way: its uploads in progress are aborted, within
-the same 10 seconds, before its connections are closed.
+when its `Vertx` instance is closed, in the same way: its uploads in progress are aborted and its
+object streams failed, within the same 10 seconds, before its connections are closed. Once the
+verticle or the `Vertx` has started closing, the client's operations fail with
+"The S3 client is closed", even before the close reaches the client.
 
 Don't use a client after its `Vertx` is closed. Every asynchronous method still returns a `Future`
 that has already completed, and none throws: an operation's `Future` has failed with
-"The S3 client is closed", and `close()`'s has succeeded. Known issue (Vert.x 5.2.4): with a
-default `Vertx`, that `Future` is bound to an event-loop context of the closed `Vertx`, which runs
-nothing: adding a listener to it throws `RejectedExecutionException`, and its listeners never run.
-That holds for every `Future` bound to an event-loop context of a closed `Vertx`, the client's
-included.
+"The S3 client is closed", and `close()`'s has succeeded. The same holds for the client's object
+streams, which the close has failed: none of their methods throws, `cancel()`'s `Future` has
+succeeded, and those of `collect`, `pipeTo` and a pipe's `to` have failed. Known issue (Vert.x
+5.2.4): with a default `Vertx`, such a `Future` is bound to an event-loop context of the closed
+`Vertx`, which runs nothing: adding a listener to it throws `RejectedExecutionException`, and its
+listeners never run. That holds for every `Future` bound to an event-loop context of a closed
+`Vertx`, the client's included, and a failure an object stream kept for its next exception handler
+is never delivered there.
 
 Set an idle timeout in production: it's what bounds a request whose server or network goes silent
 (see "Transport options"). Known issue (Vert.x 5.2.3 and 5.2.4): an upload that fails, or that

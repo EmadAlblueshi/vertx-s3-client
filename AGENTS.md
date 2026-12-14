@@ -38,7 +38,9 @@ Where this file and the rules disagree, stop and ask the owner.
     (`ContextInternal.promise()`).
   - `VertxInternal`, `CloseableResource` and `Closeable`: the client registers with its owner as
     Vert.x's own `HttpClient` does (`VertxInternal.registerResource`); a refused registration
-    names its owner (`ContextInternal.closeFuture()` compared with `VertxInternal.closeFuture()`).
+    names its owner (`ContextInternal.closeFuture()` compared with `VertxInternal.closeFuture()`),
+    and once that owner's close has started (`CloseFuture.isClosed()`, owner decision,
+    2026-12-14), the client's operations fail as closed.
   - `ContextBuilder` and `CloseFuture`: the `HttpClient`'s own scope
     (`VertxInternal.contextBuilder()`, `ContextInternal.dispatch`), so that the client aborts its
     uploads before its `HttpClient` closes.
@@ -355,25 +357,32 @@ and any addition to the public API means a new RC.
   (`VertxInternal.registerResource`, exactly as Vert.x's own `HttpClient` registers itself), the
   message of a refused registration (owner decisions, 2026-12-12: whether the
   `ContextInternal.closeFuture()` of the context `Vertx.getOrCreateContext()` returns is
-  `VertxInternal.closeFuture()`, an identity comparison and nothing else), the
-  `HttpClient`'s own scope (a context built by `VertxInternal.contextBuilder()` with its own
-  `CloseFuture`, current through `ContextInternal.dispatch` while the `HttpClient` is created; owner
-  decision, 2026-12-04, see "Closing the client" under "S3 conventions") and the one warning the
-  library logs (`LoggerFactory`, owner decision 2026-11-25; see "Security"), **only inside
+  `VertxInternal.closeFuture()`, an identity comparison and nothing else), whether that owner's
+  close has started (owner decision, 2026-12-14: `CloseFuture.isClosed()` on the same close future;
+  then every operation fails as closed, even before the close reaches the client, which another
+  resource's close can hold), the `HttpClient`'s own scope (a context built by
+  `VertxInternal.contextBuilder()` with its own `CloseFuture`, current through
+  `ContextInternal.dispatch` while the `HttpClient` is created; owner decision, 2026-12-04, see
+  "Closing the client" under "S3 conventions") and the one warning the library logs
+  (`LoggerFactory`, owner decision 2026-11-25; see "Security"), **only inside
   `impl.ContextSupport`**, the single class that may import `io.vertx.core.internal`.
   The rule-3 guard lists every internal type it uses (`PackagePolicyTest.ALLOWED_INTERNAL_TYPES`):
   another one fails the guard, and a listed type that is no longer used must be removed.
   Everything else goes through `ContextSupport.Caller` (`bind`, `succeeded`, `failed`,
-  `executeBlocking`, `promise`, `onContext`, `runOnContext`, `execute`),
-  `ContextSupport.registerResource` (with `ContextSupport.Registration`),
+  `executeBlocking`, `promise`, `onContext`, `runOnContext`, `tryRunOnContext`, `execute`),
+  `ContextSupport.registerResource` (with `ContextSupport.Registration` and its
+  `ownerClosing`),
   `ContextSupport.createOwned` (with `ContextSupport.Owned`) and `ContextSupport.warn`. An explicit
   `close()` goes through the registration, which unregisters, so a closed client isn't referenced by
   its context until undeploy. Any other internal API needs explicit approval.
 - **On every Vert.x version bump, re-verify every internal API usage** before merging: compile,
   then run the context suites on all four caller kinds, `ContextSupportTest`,
   `S3ClientImplRegistrationTest`, which fails if a refusal's message no longer names the owner
-  that refused, or if a close that starts while a client is being created no longer waits for
-  it, and the five undeploy and `Vertx.close()` tests in `StreamingUploadStubTest`, which fail if
+  that refused, if a close that starts while a client is being created no longer waits for it, or
+  if a client created while another hook holds its owner's close no longer fails its operations as
+  closed (its hook ahead relies on `CloseFuture` closing its hooks in the order of a `HashMap`,
+  where a hash code of 0 comes first: if that changed, the test fails its precondition), and the
+  five undeploy and `Vertx.close()` tests in `StreamingUploadStubTest`, which fail if
   the `HttpClient` no longer lands in its own scope:
   `undeployAbortsTheUploadInProgressOnAnEventLoop`, `undeployAbortsTheUploadInProgressOnAWorker`,
   `undeployAbortsTheUploadInProgressOnAVirtualThread`,
@@ -484,9 +493,12 @@ and any addition to the public API means a new RC.
   flight are reset, and once they settle the upload is aborted; a completion already in flight
   may finish (see "Closing the client" below). Every handle is closed. File problems are
   `S3ClientException`s; S3 failures pass through.
-- Closing the client (`close()`) fails every upload in progress at once, waits at most
-  `S3ClientImpl.CLOSE_GRACE_MILLIS` (10 s) for their aborts and for completions already in
-  flight, then closes the transport, which fails whatever still waits (a connection in the known
+- Closing the client (`close()`) fails every upload in progress and every object stream still
+  open at once, a stream whose whole body has arrived included
+  (`ObjectStreamImpl.closeByClient`, with "The S3 client was closed during the download"),
+  waits at most `S3ClientImpl.CLOSE_GRACE_MILLIS` (10 s) for their aborts, for the streams'
+  failures to reach their exception handlers and for completions already in flight, then
+  closes the transport, which fails whatever still waits (a connection in the known
   issue below excepted). The grace is a Vert.x `Timer` (`Vertx.timer`), which, unlike `setTimer`,
   isn't cancelled when the context that created it closes. An abort that didn't finish is
   attached as suppressed; its multipart upload stays on the server, where `listMultipartUploads`
@@ -499,7 +511,10 @@ and any addition to the public API means a new RC.
   `stop()` instead. A client registers with its owner before it creates anything (owner
   decisions, 2026-12-12): once the owner's close has started, `S3Client.create` throws
   `IllegalStateException` with nothing created, and a close that starts while the client is
-  being created waits for the constructor, then closes the client.
+  being created waits for the constructor, then closes the client. Once its own close has started,
+  or its owner's, every operation fails with "The S3 client is closed": also one started from a
+  listener that `close()` runs before it returns, and one started before the owner's close
+  reaches the client, which another resource's close can hold.
 - No default idle timeout (owner decision, 2026-12-04, kept on 2026-12-05 when R1 was made
   precise): the client keeps Vert.x's default, none. The docs require one in production, in the
   same words in the README, the manual and the javadoc: "Set an idle timeout in production: it's
@@ -541,12 +556,16 @@ and any addition to the public API means a new RC.
   has failed with "The S3 client is closed", and `close()`'s has succeeded. To keep it so,
   `S3ClientImpl` composes inside the operation `S3ClientImpl.call` runs, never on the Future it
   returns, and `ContextSupport.Caller.bind` returns the outcome of a Future that has already
-  completed without adding a listener to it. `S3ClientImplLifecycleTest` checks every method, and
-  the rejected listener, on all four caller kinds. Not a bug upstream, so there is no upstream
-  report. The library doesn't work around it: a context-less Future would break rule 3. The
+  completed without adding a listener to it. The same holds for every method of an object stream of
+  that client, which its close has failed, and of its pipe: none throws, `cancel()`'s Future has
+  succeeded and those of `collect`, `pipeTo` and a pipe's `to` have failed, and a failure kept for
+  the next exception handler is never delivered (`ContextSupport.Caller.tryRunOnContext`).
+  `S3ClientImplLifecycleTest` checks every method of the client, of an object stream and of its
+  pipe, and the rejected listener, on all four caller kinds. Not a bug upstream, so there is no
+  upstream report. The library doesn't work around it: a context-less Future would break rule 3. The
   `S3Client` javadoc and the manual, under "Closing", say not to use a client after its `Vertx` is
-  closed. No removal condition while every Future is bound to a context of the client's `Vertx`
-  (see "Known issues" in the plan).
+  closed. No removal condition while every Future is bound to a context of the client's `Vertx` (see
+  "Known issues" in the plan).
 - Large objects are never buffered in memory. `getObject` (Buffer) is for small objects only and
   is size-capped: it fails with an `S3ClientException` pointing to `getObjectStream` instead of
   buffering a body over the cap. `getObjectStream` streams the body with backpressure.
@@ -571,7 +590,17 @@ and any addition to the public API means a new RC.
   object-stream handlers run on the caller's context (rule 4).
 - `S3ObjectStream` is handed out paused, with its own handlers attached to the response at once
   (Vert.x drops chunks that arrive with no handler set). It delivers at most one terminal event
-  (end, failure or cancellation). `cancel()` closes the connection if the response is still
+  (end, failure or cancellation), and its client tracks it until then, to fail it on close: once
+  its whole body has arrived, its connection is back in the pool, and no connection failure can
+  reach it any more. Once terminal, its methods schedule nothing (owner decisions,
+  2026-12-14): `pause`, `resume` and `fetch` do nothing, and `collect`, `pipeTo`, a pipe's
+  `to` and `blockingStream` fail at once, with the terminal failure, or "The object stream has
+  already ended" after the end; `pipeTo` and a pipe end their destination first, unless told
+  not to on failure, as Vert.x's pipe does when its source fails. On an open stream,
+  `blockingStream` resumes the stream, as `collect` does (owner decision, 2026-12-14):
+  Vert.x's own blocking stream resumes only a stream it has paused itself, so it would wait
+  forever for a stream handed out paused. Vert.x allows a blocking stream only on a non-Vert.x
+  thread or a Vert.x virtual thread. `cancel()` closes the connection if the response is still
   arriving, and fails the stream with an `S3ClientException`, so pipes don't hang. Object streams
   must be consumed or cancelled; docs and examples always show the cancel on paths that don't
   consume. That includes a failed `pipeTo` and, for an `HttpServerResponse`, the response's close
@@ -803,6 +832,17 @@ and any addition to the public API means a new RC.
   paused right after its head and from its data handler, on a client with one pooled connection:
   its exception handler runs once, on the stream's context and after `cancel()` has returned,
   counted after a second request on that connection.
+- `TransportStubTest` reads an object stream, as `getObjectStream` hands it out, to its end through
+  `blockingStream()`, on a non-Vert.x thread and on a virtual thread, the two callers Vert.x
+  allows a blocking stream on (owner decision, 2026-12-14). Its control shows Vert.x's own
+  blocking stream waiting in its iterator, with the stream neither resumed nor fetched, until the
+  test resumes it. The control names `ReadStreamIterator.awaitProgress`: after a Vert.x bump, a
+  failing control means Vert.x changed its iterator, and the override needs a second look.
+- `ObjectStreamShutdownStubTest` closes the client, undeploys the verticle that created it and
+  closes its `Vertx`, on all four caller kinds, with a paused object stream and one piped to a
+  destination full after its first write, their bodies still arriving or fully arrived: each fails
+  once, on its context, before the path completes. A body has arrived once a `headBucket` gets the
+  client's one pooled connection.
 - Virtual-thread tests are tagged `@Tag("virtual-threads")`. The `java11` profile excludes them on
   JDK 11 to 20, which in CI means JDK 11 and 17.
 - Test code compiles with `--release 11`, same as main. Virtual-thread verticles are deployed

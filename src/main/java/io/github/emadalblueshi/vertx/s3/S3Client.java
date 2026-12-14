@@ -36,7 +36,9 @@ import io.vertx.core.streams.ReadStream;
  * returns one that has completed: failed with "The S3 client is closed", or succeeded for
  * {@code close()}. But with a default {@code Vertx}, that Future is bound to an event-loop
  * context, and a closed {@code Vertx} runs nothing there: adding a listener to it throws
- * {@code RejectedExecutionException}.
+ * {@code RejectedExecutionException}. The same holds for its {@link S3ObjectStream}s, which its
+ * close has failed: their methods throw nothing, and those returning a Future return one that has
+ * completed, {@code cancel()}'s succeeded and the others failed.
  */
 @VertxGen
 public interface S3Client {
@@ -46,8 +48,9 @@ public interface S3Client {
    *
    * @param vertx the Vert.x instance the client is bound to
    * @param options the options (copied; later changes have no effect)
-   * @return the client; already closed if the verticle creating it, or else {@code vertx}, started
-   *     closing while the client was being created
+   * @return the client. If the verticle creating it, or else {@code vertx}, started closing while
+   *     the client was being created, that close closes it, and every operation fails with
+   *     "The S3 client is closed", even before the close reaches the client
    * @throws IllegalArgumentException if the options are invalid, e.g. a missing endpoint, region
    *     or credentials
    * @throws NullPointerException if {@code vertx} or {@code options} is {@code null}
@@ -254,7 +257,7 @@ public interface S3Client {
    * {@link S3ServiceException} (e.g. {@code NoSuchKey}) before any body is streamed. On success,
    * the {@link S3ObjectStream} is paused, carries the object's metadata, and its handlers run on
    * the calling context. <strong>Read it to the end or {@linkplain S3ObjectStream#cancel()
-   * cancel} it</strong>: until then it holds a pooled connection.
+   * cancel} it</strong>: while its body is still arriving, it holds a pooled connection.
    * <p>
    * The metadata also gives the response's {@linkplain S3ObjectMetadata#getStatusCode() status
    * code}, {@code 200}, and the {@linkplain S3ObjectMetadata#getObjectSize() object's size}. A
@@ -490,15 +493,20 @@ public interface S3Client {
   S3Presigner presigner();
 
   /**
-   * Closes the client and releases its HTTP connections. Idempotent. Operations started after
-   * {@code close()} fail with an {@link S3ClientException}.
+   * Closes the client and releases its HTTP connections. Idempotent. Operations started once the
+   * close has started, even from a listener that runs before {@code close()} returns, fail with an
+   * {@link S3ClientException}: "The S3 client is closed".
    * <p>
    * Uploads in progress ({@code putObject} from a stream, {@code putFile}) fail: their requests in
-   * flight are reset and their multipart uploads aborted. Closing waits at most 10 seconds for
-   * those aborts, and for an upload already completing, then closes the connections, which fails
-   * whatever still waits. A multipart upload whose abort didn't finish stays on the server, where
-   * {@link #listMultipartUploads(String, String)} finds it. The same happens when the client is
-   * closed because its verticle is undeployed or its {@code Vertx} is closed.
+   * flight are reset and their multipart uploads aborted. Object streams that haven't ended, failed
+   * or been cancelled fail once, also one whose whole body has arrived, with an
+   * {@link S3ClientException} "The S3 client was closed during the download", reported to their
+   * exception handlers on their own contexts; a pipe one of them feeds fails with it. Closing waits
+   * at most 10 seconds for those aborts and failures, and for an upload already completing, then
+   * closes the connections, which fails whatever still waits. A multipart upload whose abort didn't
+   * finish stays on the server, where {@link #listMultipartUploads(String, String)} finds it. The
+   * same happens when the client is closed because its verticle is undeployed or its {@code Vertx}
+   * is closed.
    * <p>
    * Known issue (Vert.x 5.2.3 and 5.2.4): an upload that fails, or that closing cuts off, while
    * the server or the network has stopped taking its data leaves its connection open until an

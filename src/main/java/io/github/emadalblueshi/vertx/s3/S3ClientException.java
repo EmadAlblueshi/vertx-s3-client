@@ -66,23 +66,27 @@ public class S3ClientException extends S3Exception {
    * Whether the outcome of the failed operation is unknown: the change it asked for may or may not
    * have been made.
    * <p>
-   * {@code true} only when a request that could change what is stored was sent (the client had
-   * written its whole body) and its result wasn't read: for example, the connection failed, an
-   * idle timeout expired or the client was closed before the response came, or the response was
-   * unreadable. Such requests are sent by
+   * {@code true} only when a request that could change what is stored was sent and its result
+   * wasn't read: for example, the connection failed, an idle timeout expired or the client was
+   * closed before the response came, or the response was unreadable. A request counts as sent once
+   * its whole body has been handed to the transport: a body held in a buffer at once, whatever
+   * part of it went out before the failure; one streamed from a stream or a file once its last
+   * bytes were written. Such requests are sent by
    * {@code putObject} and {@code putFile} (their PutObject or CompleteMultipartUpload),
    * {@code copyObject}, {@code deleteObject}, {@code createBucket}, {@code deleteBucket},
    * {@code createMultipartUpload}, {@code completeMultipartUpload} and
    * {@code abortMultipartUpload}.
    * <p>
    * {@code false} means nothing was stored: an argument check failed, or the client was closed
-   * before the operation started; the failure came before such a request was sent, or cut it off
-   * before its whole body was written, which a server can't store; the operation only reads (the
+   * before the operation started; the failure came before such a request was sent, which for a
+   * streamed body means before its last bytes were written, short of its {@code Content-Length},
+   * so that a server can't store it; the operation only reads (the
    * get, head and list operations); or an upload from a stream or a file failed before its
    * PutObject or CompleteMultipartUpload was sent, and its multipart upload, if any, was aborted.
-   * An abort that failed is attached as suppressed, and a CreateMultipartUpload whose response was
-   * lost leaves an upload whose id the client never got: such multipart uploads stay on the
-   * server, where {@link S3Client#listMultipartUploads} finds them, but no object was stored.
+   * An abort that failed is attached to the exception as suppressed, and a CreateMultipartUpload
+   * whose response was lost leaves an upload whose id the client never got: such multipart uploads
+   * stay on the server, where {@link S3Client#listMultipartUploads} finds them, but no object was
+   * stored.
    * <p>
    * To resolve an unknown outcome, read the state back before repeating the request: an object
    * with {@link S3Client#headObject} or {@link S3Client#listObjects}, comparing its {@code ETag}

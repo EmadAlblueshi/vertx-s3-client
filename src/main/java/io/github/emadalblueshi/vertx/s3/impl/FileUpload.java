@@ -265,12 +265,16 @@ final class FileUpload implements ActiveUpload {
     });
   }
 
-  /** Records the first failure and resets the requests in flight; the abort follows once they settle. */
+  /**
+   * Records the first failure and resets the requests in flight; the abort follows once they
+   * settle. A failure that isn't an {@code S3Exception} (the file's) is recorded as the
+   * {@code S3ClientException} the upload fails with, so that a failed abort is attached to that.
+   */
   private void fail(Throwable cause) {
     if (failure != null || finishing) {
       return;
     }
-    failure = cause;
+    failure = cause instanceof S3Exception ? cause : readFailure(filename, cause, false);
     for (Transport.StreamedExchange exchange : new ArrayList<>(exchanges.values())) {
       exchange.reset(cause);
     }

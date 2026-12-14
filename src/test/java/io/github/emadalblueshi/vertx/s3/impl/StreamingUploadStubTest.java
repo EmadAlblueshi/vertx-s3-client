@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -839,6 +840,54 @@ class StreamingUploadStubTest {
         assertEquals(List.of("POST /bucket/k?uploads= ", "DELETE /bucket/k?uploadId=up-1 "),
           descriptionsWithoutBodies(0));
         assertEquals(opener.opened.get(), opener.closed.get());
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * A file that can't be opened for its third part fails the upload with an S3ClientException,
+   * and an abort that fails too is attached to that exception as suppressed, not to its cause. The
+   * stub holds parts 1 and 2 until both have arrived and the test has deleted the file, so the open
+   * of part 3, which waits for a free slot, fails; the abort gets a 500.
+   */
+  @Test
+  void aFileUploadsFailedAbortIsAttachedToTheExceptionItFailsWith(VertxTestContext testContext) {
+    Promise<Void> deleted = Promise.promise();
+    responder.set(c -> {
+      if (c.method == HttpMethod.PUT) {
+        return deleted.future().compose(v -> s3(c));
+      }
+      return c.method == HttpMethod.DELETE
+        ? Future.succeededFuture(new Reply(500, "<Error><Code>InternalError</Code><Message>abort</Message></Error>"))
+        : s3(c);
+    });
+    Future<Captured> part1 = arrival("PUT /bucket/k?partNumber=1&");
+    Future<Captured> part2 = arrival("PUT /bucket/k?partNumber=2&");
+    RecordingOpener opener = new RecordingOpener();
+    tempFile("abcdefghij")
+      .compose(path -> {
+        Future<String> upload = client().putFile("bucket", "k", path, null, 4, 3, opener);
+        Future.all(part1, part2).compose(v -> vertx.fileSystem().delete(path)).onComplete(deleted);
+        return upload;
+      })
+      .onComplete(testContext.failing(e -> testContext.verify(() -> {
+        S3ClientException failure = assertInstanceOf(S3ClientException.class, e);
+        assertFalse(failure.isOutcomeUnknown(), "no completion was sent: nothing stored");
+        assertEquals(1, failure.getSuppressed().length, "the abort's failure");
+        S3ServiceException abort = assertInstanceOf(S3ServiceException.class, failure.getSuppressed()[0]);
+        assertEquals(500, abort.getStatusCode());
+        assertEquals("InternalError", abort.getErrorCode());
+        assertEquals(0, failure.getCause().getSuppressed().length, "attached once, to the failure");
+        List<String> sent = descriptionsWithoutBodies(0);
+        assertEquals(4, sent.size(), sent::toString);
+        assertEquals("POST /bucket/k?uploads= ", sent.get(0));
+        // Parts 1 and 2 are sent in parallel, so the stub may see them in either order
+        assertEquals(Set.of("PUT /bucket/k?partNumber=1&uploadId=up-1 ", "PUT /bucket/k?partNumber=2&uploadId=up-1 "),
+          Set.copyOf(sent.subList(1, 3)));
+        assertEquals("DELETE /bucket/k?uploadId=up-1 ", sent.get(3));
+        // The check, then a hash and a send handle for parts 1 and 2; the hash open of part 3 failed
+        assertEquals(6, opener.opened.get(), "opens");
+        assertEquals(5, opener.closed.get(), "every handle opened was closed");
         testContext.completeNow();
       })));
   }

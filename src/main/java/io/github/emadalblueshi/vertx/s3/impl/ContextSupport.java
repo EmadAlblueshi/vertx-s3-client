@@ -3,6 +3,7 @@ package io.github.emadalblueshi.vertx.s3.impl;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -30,7 +31,9 @@ import io.vertx.core.internal.logging.LoggerFactory;
  *   ({@code VertxInternal.registerResource}, which replaces the deprecated
  *   {@code ContextInternal.addCloseHook}). A refusal's message compares, by identity only, the
  *   {@code ContextInternal.closeFuture()} of the creating context with
- *   {@code VertxInternal.closeFuture()} (owner decisions, 2026-12-12).</li>
+ *   {@code VertxInternal.closeFuture()} (owner decisions, 2026-12-12). Once registered,
+ *   {@link Registration#ownerClosing()} tells whether that close future has started closing
+ *   ({@code CloseFuture.isClosed()}).</li>
  *   <li>{@link #createOwned}: creates the client's {@code HttpClient} in a scope of its own, which
  *   only the client closes (a context built with its own {@code CloseFuture}, current through
  *   {@code ContextInternal.dispatch}; owner decision, 2026-12-04). So undeploying the verticle or
@@ -62,23 +65,24 @@ final class ContextSupport {
    *
    * @param shutdown shuts the resource down; called at most once through the registration, by the
    *     owner possibly on another thread as soon as the registration is done
-   * @return the registration; {@link Registration#close()} unregisters and shuts down
+   * @return the registration; {@link Registration#close()} unregisters and shuts down, and
+   *     {@link Registration#ownerClosing()} tells whether the owner's close has started
    * @throws IllegalStateException if the owner's close has started: "The Vert.x instance is
    *     closed" if the owner is the {@code Vertx}, "The creating context is already closed" if it
    *     is a verticle's context (undeployed)
    */
   static Registration registerResource(Vertx vertx, Supplier<Future<Void>> shutdown) {
     Objects.requireNonNull(shutdown, "shutdown");
+    // The close future registerResource uses (Vert.x 5.2.4): the current context's when the Vertx
+    // owns it, which getOrCreateContext() returns, otherwise the Vertx's, which a new context has
+    CloseFuture owner = ((ContextInternal) vertx.getOrCreateContext()).closeFuture();
     io.vertx.core.internal.Closeable resource = timeout -> shutdown.get();
     CloseableResource<io.vertx.core.internal.Closeable> hook = ((VertxInternal) vertx).registerResource(resource);
     if (hook == null) {
-      // Which close future refused (Vert.x 5.2.4): the current context's when the Vertx owns it,
-      // which getOrCreateContext() returns, otherwise the Vertx's, which a new context has
-      CloseFuture refused = ((ContextInternal) vertx.getOrCreateContext()).closeFuture();
-      throw new IllegalStateException(refused == ((VertxInternal) vertx).closeFuture()
+      throw new IllegalStateException(owner == ((VertxInternal) vertx).closeFuture()
         ? "The Vert.x instance is closed" : "The creating context is already closed");
     }
-    return new Registration(hook);
+    return new Registration(hook, owner);
   }
 
   /**
@@ -157,9 +161,20 @@ final class ContextSupport {
   static final class Registration {
 
     private final CloseableResource<io.vertx.core.internal.Closeable> hook;
+    private final CloseFuture owner;
 
-    private Registration(CloseableResource<io.vertx.core.internal.Closeable> hook) {
+    private Registration(CloseableResource<io.vertx.core.internal.Closeable> hook, CloseFuture owner) {
       this.hook = hook;
+      this.owner = owner;
+    }
+
+    /**
+     * Whether the owner's close has started. Its close future then shuts down what is registered
+     * with it, one after the other on the closing thread, so the resource's shutdown may come
+     * later: another resource's close can hold it.
+     */
+    boolean ownerClosing() {
+      return owner.isClosed();
     }
 
     /**
@@ -245,6 +260,21 @@ final class ContextSupport {
     /** Runs {@code action} later on the caller's context (never synchronously). */
     void runOnContext(Runnable action) {
       context.runOnContext(v -> action.run());
+    }
+
+    /**
+     * {@link #runOnContext}, unless the caller's context runs nothing more because its
+     * {@code Vertx} is closed: then {@code action} never runs, and nothing is thrown.
+     *
+     * @return whether {@code action} was scheduled
+     */
+    boolean tryRunOnContext(Runnable action) {
+      try {
+        context.runOnContext(v -> action.run());
+        return true;
+      } catch (RejectedExecutionException e) {
+        return false;
+      }
     }
 
     /**

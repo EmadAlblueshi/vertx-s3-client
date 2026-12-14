@@ -17,6 +17,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collector;
@@ -520,6 +521,40 @@ class TransportStubTest {
       assertEquals(1, requests.get(), "the stub read the whole request");
       testContext.completeNow();
     })));
+  }
+
+  /**
+   * A buffered request counts as sent once its whole body is handed to the transport, whatever
+   * part of it went out: a write cut off mid-body leaves the outcome unknown. The stub closes the
+   * connection at the first chunk of an 8 MiB body, so it never gets the whole body, whatever
+   * else it reads before the close.
+   */
+  @Test
+  void aBufferedWriteCutOffMidBodyLeavesTheOutcomeUnknown(VertxTestContext testContext) {
+    int size = 8 * 1024 * 1024;
+    AtomicLong received = new AtomicLong();
+    vertx.createHttpServer()
+      .requestHandler(request -> request.handler(chunk -> {
+        if (received.getAndAdd(chunk.length()) == 0) {
+          request.connection().close();
+        }
+      }))
+      .listen(0, "localhost")
+      .compose(cutting -> {
+        S3Client client = S3Client.create(vertx, options(cutting.actualPort(), false));
+        return client.putObject("bucket", "key", Buffer.buffer(new byte[size]))
+          .<Void>transform(ar -> {
+            testContext.verify(() -> {
+              S3ClientException failure = assertInstanceOf(S3ClientException.class, ar.cause());
+              assertTrue(failure.isOutcomeUnknown(), "sent: its whole body was handed to the transport");
+              assertTrue(received.get() > 0 && received.get() < size, () -> "the stub got " + received.get());
+            });
+            return Future.succeededFuture();
+          })
+          .eventually(client::close)
+          .eventually(cutting::close);
+      })
+      .onComplete(testContext.succeedingThenComplete());
   }
 
   /**
@@ -1677,6 +1712,293 @@ class TransportStubTest {
       assertTrue(errors.isEmpty(), errors.toString());
       testContext.completeNow();
     })));
+  }
+
+  /**
+   * A consumer started once an object stream is over fails at once instead of waiting for an event
+   * that never comes: after the end, with "The object stream has already ended"; after a
+   * cancellation already delivered to an exception handler, with the cancellation. That holds for
+   * {@code collect}, {@code pipeTo} and a pipe's {@code to}, whose Futures have already failed, and
+   * for a blocking stream, read on a plain thread.
+   */
+  @Test
+  void aConsumerStartedOnceTheStreamIsOverFailsAtOnce(VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    responder.set(c -> new Stub(200, "tiny"));
+    List<Throwable> reported = new java.util.concurrent.CopyOnWriteArrayList<>();
+    Promise<Void> cancellationReported = Promise.promise();
+    client.getObjectStream("bucket", "ended")
+      .compose(ended -> ended.collect(java.util.stream.Collectors.counting()).map(ended))
+      .compose(ended -> client.getObjectStream("bucket", "cancelled").compose(cancelled -> {
+        cancelled.exceptionHandler(e -> {
+          reported.add(e);
+          cancellationReported.tryComplete();
+        });
+        return cancelled.cancel().compose(v -> cancellationReported.future())
+          .map(v -> java.util.Arrays.asList(ended, cancelled));
+      }))
+      .eventually(client::close)
+      .onComplete(testContext.succeeding(streams -> testContext.verify(() -> {
+        assertEquals(1, reported.size(), "the cancellation was delivered");
+        assertOverForEveryConsumer(streams.get(0), "The object stream has already ended");
+        assertOverForEveryConsumer(streams.get(1), "The object stream was cancelled");
+        testContext.completeNow();
+      })));
+  }
+
+  private static void assertOverForEveryConsumer(S3ObjectStream stream, String failure) throws Exception {
+    List<Future<?>> consumers = java.util.Arrays.asList(
+      stream.collect(java.util.stream.Collectors.counting()),
+      stream.pipeTo(new Discard()),
+      stream.pipe().to(new Discard()));
+    for (Future<?> consumer : consumers) {
+      assertTrue(consumer.isComplete(), "failed at once");
+      S3ClientException cause = assertInstanceOf(S3ClientException.class, consumer.cause());
+      assertEquals(failure, cause.getMessage());
+      assertFalse(cause.isOutcomeUnknown(), "a read");
+    }
+    java.util.concurrent.FutureTask<Throwable> read = new java.util.concurrent.FutureTask<>(() -> {
+      try {
+        stream.blockingStream().count();
+        return null;
+      } catch (RuntimeException e) {
+        return e;
+      }
+    });
+    Thread reader = new Thread(read, "blocking-reader");
+    reader.setDaemon(true);
+    reader.start();
+    // The timeout only turns a hang into a failure
+    S3ClientException blocking = assertInstanceOf(S3ClientException.class, read.get(10, TimeUnit.SECONDS));
+    assertEquals(failure, blocking.getMessage());
+  }
+
+  /** A destination that takes everything. */
+  private static final class Discard implements io.vertx.core.streams.WriteStream<Buffer> {
+    @Override
+    public io.vertx.core.streams.WriteStream<Buffer> exceptionHandler(io.vertx.core.Handler<Throwable> handler) {
+      return this;
+    }
+
+    @Override
+    public Future<Void> write(Buffer data) {
+      return Future.succeededFuture();
+    }
+
+    @Override
+    public Future<Void> end() {
+      return Future.succeededFuture();
+    }
+
+    @Override
+    public io.vertx.core.streams.WriteStream<Buffer> setWriteQueueMaxSize(int maxSize) {
+      return this;
+    }
+
+    @Override
+    public boolean writeQueueFull() {
+      return false;
+    }
+
+    @Override
+    public io.vertx.core.streams.WriteStream<Buffer> drainHandler(io.vertx.core.Handler<Void> handler) {
+      return this;
+    }
+  }
+
+  /**
+   * A blocking stream reads an object stream as {@code getObjectStream} hands it out, paused, to
+   * its end, as Vert.x's own blocking stream wouldn't (see the control below):
+   * {@code blockingStream()} resumes the stream, as {@code collect} does (owner decision,
+   * 2026-12-14). Vert.x allows a blocking stream only on a non-Vert.x thread and on a Vert.x
+   * virtual thread, the two callers here: on an event loop or a worker, its iterator throws
+   * {@code IllegalStateException} when it has to wait. The object, 256 KiB, comes in at least 32
+   * chunks, of at most 8 KiB each (Vert.x's default).
+   */
+  @Test
+  void aBlockingStreamReadsAnObjectStreamAsHandedOutOnANonVertxThread(VertxTestContext testContext) {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    Buffer object = blockingStreamObject();
+    responder.set(c -> new Stub(200, object));
+    Promise<Buffer> read = Promise.promise();
+    Thread caller = new Thread(() -> {
+      try {
+        // The timeout only turns a hang into a failure
+        S3ObjectStream stream = client.getObjectStream("bucket", "object").await(10, TimeUnit.SECONDS);
+        read.complete(readToTheEnd(stream.blockingStream()));
+      } catch (Throwable e) {
+        read.fail(e);
+      }
+    }, "non-vertx-caller");
+    caller.setDaemon(true);
+    caller.start();
+    read.future().eventually(client::close).onComplete(testContext.succeeding(all -> testContext.verify(() -> {
+      assertEquals(object, all);
+      testContext.completeNow();
+    })));
+  }
+
+  @Test
+  @Tag("virtual-threads")
+  void aBlockingStreamReadsAnObjectStreamAsHandedOutOnAVirtualThread(VertxTestContext testContext) {
+    S3ClientOptions options = options(http.actualPort(), false);
+    Buffer object = blockingStreamObject();
+    responder.set(c -> new Stub(200, object));
+    AtomicReference<Buffer> read = new AtomicReference<>();
+    List<String> contexts = new CopyOnWriteArrayList<>();
+    vertx.deployVerticle(new VerticleBase() {
+      @Override
+      public Future<?> start() throws Exception {
+        S3Client client = S3Client.create(vertx, options);
+        try {
+          read.set(readToTheEnd(client.getObjectStream("bucket", "object").await().blockingStream()));
+          if (Vertx.currentContext() != context) {
+            contexts.add("another context once read");
+          }
+        } finally {
+          client.close().await();
+        }
+        return super.start();
+      }
+    }, new DeploymentOptions().setThreadingModel(ThreadingModel.VIRTUAL_THREAD))
+      .compose(id -> vertx.undeploy(id))
+      .onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+        assertEquals(object, read.get());
+        assertEquals(List.of(), contexts, "the reader stays on its verticle's context");
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * The control for the two tests above: Vert.x's own blocking stream ({@code ReadStream}'s
+   * default {@code blockingStream()}, here over a wrapper that leaves it as it is) resumes only a
+   * stream it has paused itself, so over an object stream as {@code getObjectStream} hands it out,
+   * it waits. Its reader, a plain thread, waits in Vert.x's iterator, which has set the stream's
+   * handlers but has neither resumed the stream nor fetched from it, so nothing can wake it; only
+   * once the test resumes the stream does the reader get the whole object. The test waits for the
+   * reader to wait there, an event, never for a time. It names Vert.x's iterator
+   * ({@code ReadStreamIterator.awaitProgress} in Vert.x 5.2.4): if Vert.x renamed it, or started
+   * resuming the stream, the control would fail, and the override would need a second look.
+   */
+  @Test
+  void vertxsOwnBlockingStreamWaitsUntilAPausedObjectStreamIsResumed() throws Exception {
+    S3Client client = S3Client.create(vertx, options(http.actualPort(), false));
+    Buffer object = blockingStreamObject();
+    responder.set(c -> new Stub(200, object));
+    try {
+      // The timeouts only turn a hang into a failure
+      S3ObjectStream stream = client.getObjectStream("bucket", "object").await(10, TimeUnit.SECONDS);
+      List<String> asked = new CopyOnWriteArrayList<>();
+      io.vertx.core.streams.ReadStream<Buffer> asVertxSeesIt = new WithVertxsBlockingStream(stream, asked);
+      Promise<Buffer> read = Promise.promise();
+      Thread reader = new Thread(() -> {
+        try {
+          read.complete(readToTheEnd(asVertxSeesIt.blockingStream()));
+        } catch (Throwable e) {
+          read.fail(e);
+        }
+      }, "blocking-reader");
+      reader.setDaemon(true);
+      reader.start();
+      awaitWaitingInVertxsIterator(reader);
+      assertEquals(List.of(), asked, "Vert.x's iterator neither resumed the stream nor fetched from it");
+      assertFalse(read.future().isComplete(), "nothing read");
+      stream.resume();
+      assertEquals(object, read.future().await(10, TimeUnit.SECONDS));
+    } finally {
+      client.close().await(10, TimeUnit.SECONDS);
+    }
+  }
+
+  /** 256 KiB of random bytes, fixed by the seed. */
+  private static Buffer blockingStreamObject() {
+    byte[] bytes = new byte[256 * 1024];
+    new Random(14).nextBytes(bytes);
+    return Buffer.buffer(bytes);
+  }
+
+  private static Buffer readToTheEnd(Stream<Buffer> blocking) {
+    Buffer all = Buffer.buffer();
+    blocking.forEach(all::appendBuffer);
+    return all;
+  }
+
+  /**
+   * Waits until {@code reader} waits in Vert.x's blocking iterator, which it leaves only once the
+   * stream emits; the deadline only turns a hang into a failure.
+   */
+  private static void awaitWaitingInVertxsIterator(Thread reader) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (!waitingInVertxsIterator(reader)) {
+      assertTrue(reader.isAlive(), "the reader ended without waiting in Vert.x's iterator");
+      assertTrue(System.nanoTime() < deadline, "the reader never waited in Vert.x's iterator");
+      Thread.sleep(1);
+    }
+  }
+
+  /**
+   * Whether {@code reader} is inside Vert.x's wait for the stream to emit and parked: once inside,
+   * it stays there until the stream emits.
+   */
+  private static boolean waitingInVertxsIterator(Thread reader) {
+    boolean inside = false;
+    for (StackTraceElement frame : reader.getStackTrace()) {
+      inside |= frame.getClassName().equals("io.vertx.core.internal.streams.ReadStreamIterator")
+        && frame.getMethodName().equals("awaitProgress");
+    }
+    return inside && reader.getState() == Thread.State.WAITING;
+  }
+
+  /**
+   * An object stream seen as a plain {@code ReadStream}, so its {@code blockingStream()} is
+   * Vert.x's own; records every {@code resume} and {@code fetch} it is asked for.
+   */
+  private static final class WithVertxsBlockingStream implements io.vertx.core.streams.ReadStream<Buffer> {
+    private final S3ObjectStream stream;
+    private final List<String> asked;
+
+    WithVertxsBlockingStream(S3ObjectStream stream, List<String> asked) {
+      this.stream = stream;
+      this.asked = asked;
+    }
+
+    @Override
+    public io.vertx.core.streams.ReadStream<Buffer> exceptionHandler(io.vertx.core.Handler<Throwable> handler) {
+      stream.exceptionHandler(handler);
+      return this;
+    }
+
+    @Override
+    public io.vertx.core.streams.ReadStream<Buffer> handler(io.vertx.core.Handler<Buffer> handler) {
+      stream.handler(handler);
+      return this;
+    }
+
+    @Override
+    public io.vertx.core.streams.ReadStream<Buffer> pause() {
+      stream.pause();
+      return this;
+    }
+
+    @Override
+    public io.vertx.core.streams.ReadStream<Buffer> resume() {
+      asked.add("resume");
+      stream.resume();
+      return this;
+    }
+
+    @Override
+    public io.vertx.core.streams.ReadStream<Buffer> fetch(long amount) {
+      asked.add("fetch " + amount);
+      stream.fetch(amount);
+      return this;
+    }
+
+    @Override
+    public io.vertx.core.streams.ReadStream<Buffer> endHandler(io.vertx.core.Handler<Void> endHandler) {
+      stream.endHandler(endHandler);
+      return this;
+    }
   }
 
   /**

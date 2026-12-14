@@ -80,12 +80,18 @@ In this library:
    `Vertx.getOrCreateContext()` returns there: an event-loop context with a default `Vertx`, or a
    context on the executor an `EventExecutorProvider` supplies for that thread.
 2. `close()` fails every operation in progress and every later one, and completes; a second
-   `close()` completes too.
+   `close()` completes too. An operation started once the close has started fails as closed, even
+   one started from a listener that `close()` runs before it returns (owner decision,
+   2026-12-13).
 3. Undeploying the verticle that created the client closes it as `close()` does.
 4. `Vertx.close()` closes the client as `close()` does; `S3Client.create` on a closing or closed
-   `Vertx` throws, with nothing created, or closes what it created.
+   `Vertx` throws, with nothing created, or closes what it created. Once the owner's close has
+   started, every operation fails as closed, even before the close reaches the client, which
+   another resource's close can hold, so `create` never returns a client that sends requests
+   while its owner closes (owner decision, 2026-12-13).
 5. `S3ObjectStream.cancel()` completes and never fails; the stream then delivers its cancellation
-   once, after `cancel()` returns, and a `collect`, `pipeTo` or `pipe` started later fails.
+   once, after `cancel()` returns, and a `collect`, `pipeTo` or `pipe` started later fails at
+   once.
 6. Connection loss: before sending, after sending, while a body arrives, on a paused object
    stream, and during an upload. The library never reconnects or retries: a request on a pooled
    connection the server has closed fails like any lost connection. Drain: a streamed request
@@ -103,9 +109,25 @@ In this library:
     that can't run on a closed `Vertx` (see "Known issues").
 11. A client used after its `Vertx` is closed: each method returning a Future completes at once
     and throws nothing, an operation's Future failed with "The S3 client is closed" and
-    `close()`'s succeeded (owner decision, 2026-12-13). With a default `Vertx`, their listeners
-    can't run (a known issue, see 10); the `S3Client` javadoc and the manual's "Closing" say so.
-12. `close()`, an undeploy or `Vertx.close()` while an object stream is open (paused or flowing).
+    `close()`'s succeeded (owner decision, 2026-12-13). So does every method of an object stream
+    of that client, which its close failed, and of its pipe: none throws, `cancel()`'s Future
+    succeeded and those of `collect`, `pipeTo` and a pipe's `to` failed (owner decision,
+    2026-12-13). With a default `Vertx`, their listeners can't run (a known issue, see 10); the
+    `S3Client` javadoc and the manual's "Closing" say so.
+12. `close()`, an undeploy or `Vertx.close()` while an object stream is open (paused or flowing),
+    its body still arriving or fully arrived: the stream fails once, before the close completes,
+    and a pipe it had paused completes with that failure (owner decision, 2026-12-13). Its client
+    tracks it until its terminal event: once its whole body has arrived, its connection is back in
+    the pool, and no connection failure can reach it any more.
+13. An object stream that has ended, failed or been cancelled never makes a consumer wait:
+    `collect`, `pipeTo`, a pipe's `to` and `blockingStream` started afterwards fail at once, with
+    the terminal failure, or "The object stream has already ended" after the end; `pipeTo` and a
+    pipe end their destination first, unless told not to on failure (owner decisions,
+    2026-12-14). Nor does an open one: `blockingStream`, like `collect`, resumes the stream it
+    reads (owner decision, 2026-12-14). Vert.x's own blocking stream resumes only a stream it has
+    paused itself, so iterating a stream from `getObjectStream`, which is handed out paused, would
+    wait forever. Vert.x allows a blocking stream only on a non-Vert.x thread or a Vert.x virtual
+    thread.
 
 Enforced by:
 1. `S3ClientContextTestBase` (47 tests, every public operation, successes and failures, run by
@@ -124,7 +146,13 @@ Enforced by:
    `StreamingUploadStubTest#closingTheClientResetsThePartInFlightAndAborts`,
    `#closingTheClientResetsTheFilePartsAndAborts`,
    `#closingTheClientDuringASentPutObjectLeavesTheOutcomeUnknown`,
-   `#aClientClosedWhileItsFileIsCheckedFailsBeforeSending`.
+   `#aClientClosedWhileItsFileIsCheckedFailsBeforeSending`;
+   `S3ClientImplLifecycleTest#anOperationStartedInsideCloseFailsAsClosedOnAnEventLoop`,
+   `#anOperationStartedInsideCloseFailsAsClosedOnAWorker`,
+   `#anOperationStartedInsideCloseFailsAsClosedOnAVirtualThread` (a verticle's `close()` fails an
+   upload that has sent nothing, and runs the listeners of its Future, inside `close()`: every
+   operation they start). Without the fix, the operations aren't failed at once (checked
+   2026-12-14).
 3. `S3ClientCloseHookTest` (3 tests);
    `StreamingUploadStubTest#undeployAbortsTheUploadInProgressOnAnEventLoop`,
    `#undeployAbortsTheUploadInProgressOnAWorker`,
@@ -133,7 +161,14 @@ Enforced by:
 4. `S3ClientImplLifecycleTest#closingVertxClosesTheClient`;
    `StreamingUploadStubTest#closingVertxAbortsTheUploadOfAClientCreatedInAVerticle`,
    `#closingVertxAbortsTheUploadOfAClientCreatedOutsideAVerticle`;
-   `S3ClientImplRegistrationTest` (the closed, closing and `stop()` cases on every caller kind);
+   `S3ClientImplRegistrationTest` (the closed, closing and `stop()` cases on every caller kind,
+   and `#aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperationOnAnEventLoop`,
+   `#aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperationOnAWorker`,
+   `#aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperationOnAVirtualThread` and
+   `#aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperationOnANonVertxThread`: a hook
+   ahead of the client's holds the close, so it hasn't reached the client when `create` returns,
+   and every operation has failed as closed before any request; without the fix, they were sent,
+   and failed with "Connection refused" or "Pool closed", checked 2026-12-14);
    `ContextSupportTest#createOwnedThrowsWhatCreateThrowsAndClosesTheScope`.
 5. `TransportStubTest#cancelDeliversTheCancellationAfterItReturnsOnAnEventLoop`,
    `#cancelDeliversTheCancellationAfterItReturnsOnAWorker`,
@@ -194,14 +229,43 @@ Enforced by:
     `ContextSupportTest#bindingACompletedFutureAddsNoListenerAndStaysOnTheCallersContext`. On the
     code before the fix (owner decision, 2026-12-13), the four caller-kind tests fail on exactly
     the five calls that threw, `listBuckets`, `listObjects`, both `copyObject` overloads and
-    `close()`, and the `bind` test fails, as `bind` threw (checked 2026-12-13).
+    `close()`, and the `bind` test fails, as `bind` threw (checked 2026-12-13). The streams:
+    `#everyMethodOfAnObjectStreamOfAClosedVertxCompletesAtOnceOnANonVertxThread`,
+    `#everyMethodOfAnObjectStreamOfAClosedVertxCompletesAtOnceOnAnEventLoop`,
+    `#everyMethodOfAnObjectStreamOfAClosedVertxCompletesAtOnceOnAWorker`,
+    `#everyMethodOfAnObjectStreamOfAClosedVertxCompletesAtOnceOnAVirtualThread` (every method of
+    an object stream and of its pipe, which
+    `#theStreamTestsCallEveryMethodOfAnObjectStreamAndOfItsPipe` counts against `S3ObjectStream`
+    and `Pipe`, on a stream whose body was still arriving, fully arrived, read to its end, or
+    cancelled; each listener rejected). Without the fix, on a stream still arriving,
+    `exceptionHandler`, `resume`, `fetch`, `collect`, `blockingStream`, `pipeTo` and `pipe` threw
+    `RejectedExecutionException`, so no pipe could be had (checked 2026-12-14).
 12. `TransportStubTest#closingTheClientFailsAnOpenObjectStreamOnceAndClosesItsConnection`,
     `#undeployFailsAnOpenObjectStreamOnceOnAnEventLoop`,
     `#undeployFailsAnOpenObjectStreamOnceOnAWorker`,
     `#undeployFailsAnOpenObjectStreamOnceOnAVirtualThread`,
     `#closingVertxFailsAnOpenObjectStreamOnceAndClosesItsConnection`, each with the stream paused
     and flowing: one failure, an `S3ClientException` with a known outcome, and the stub sees the
-    connection close.
+    connection close. `ObjectStreamShutdownStubTest` (24 tests): the three paths, with the body
+    still arriving or fully arrived, on all four caller kinds; a paused stream and one piped to a
+    destination full after its first write each fail once, with "The S3 client was closed during
+    the download", on the stream's context, before the path completes, the pipe's destination
+    ended, and every connection the stub accepted closes. A body has arrived once a `headBucket`
+    gets the client's one pooled connection. Without the fix, the arrived cases fail (no failure,
+    and the pipe never completes), and the arriving ones on the failure's message, as their
+    connection's close failed them (checked 2026-12-14).
+13. `TransportStubTest#aConsumerStartedOnceTheStreamIsOverFailsAtOnce` (after the end, and after a
+    cancellation already delivered); the ended and cancelled streams of the
+    `S3ClientImplLifecycleTest` stream tests of 11. Without the fix, a `collect` started after the
+    end doesn't fail at once (checked 2026-12-14): it waits for an end already delivered. An open
+    stream: `TransportStubTest#aBlockingStreamReadsAnObjectStreamAsHandedOutOnANonVertxThread` and
+    `#aBlockingStreamReadsAnObjectStreamAsHandedOutOnAVirtualThread` read 256 KiB, as handed out,
+    to its end, on the two callers Vert.x allows a blocking stream on; on an event loop or a worker,
+    Vert.x's iterator throws `IllegalStateException` when it has to wait. Without the resume, both
+    wait until their safety net fails them (checked 2026-12-14). Their control,
+    `#vertxsOwnBlockingStreamWaitsUntilAPausedObjectStreamIsResumed`, shows Vert.x's own blocking
+    stream waiting in its iterator, with the stream neither resumed nor fetched, until the test
+    resumes it; it checks Vert.x, so it passes with and without the resume.
 
 ### R2. Every failure tells the truth
 Every failure tells the truth: not stored, stored or unknown, never confused; distinguishable
@@ -213,12 +277,14 @@ In this library:
    every other failure is an `S3ClientException`, created only through
    `S3ClientException.outcomeUnknown` or `outcomeKnown`.
 2. `isOutcomeUnknown()` is `true` only when a request that could change stored state was sent
-   (its whole body handed to the transport) and its result wasn't read, including a `2xx` result
+   (its whole body handed to the transport: a buffered body at once, whatever part of it went
+   out; a streamed one at its final write) and its result wasn't read, including a `2xx` result
    over the 4 MiB limit.
 3. It is `false` only with proof that nothing was stored: an argument check, a closed client, a
-   failure before sending or before the whole body was written (its `Content-Length` unmet), a
+   failure before sending or before a streamed body's final write (its `Content-Length` unmet), a
    read, or an upload's part or CreateMultipartUpload once the upload is aborted (no completion
-   was sent).
+   was sent). An abort that fails too is attached as suppressed to the exception the upload fails
+   with, for `putObject` from a stream and `putFile` alike (owner decision, 2026-12-13).
 4. Told apart without parsing a message: the exception's type, `getStatusCode()`,
    `getErrorCode()` and `isOutcomeUnknown()`.
 5. The docs say how to resolve an unknown outcome: the manual's "Errors" and "Copying objects",
@@ -255,7 +321,10 @@ Enforced by:
    `#closingTheClientOnceASinglePutBodyIsWrittenLeavesTheOutcomeUnknown`,
    `#closingTheClientDuringAnEmptyFilesSentPutLeavesTheOutcomeUnknown`,
    `#aFileFailingOnceItsSinglePutBodyIsWrittenLeavesTheOutcomeUnknown`; the `CopyObjectStubTest`
-   close, undeploy and lost-connection tests.
+   close, undeploy and lost-connection tests;
+   `TransportStubTest#aBufferedWriteCutOffMidBodyLeavesTheOutcomeUnknown` (the stub closes the
+   connection at the first chunk of an 8 MiB body; it passes before and after the wording fix of
+   2026-12-14, which brought the docs in line with it).
 3. `TransportStubTest#aFailureBeforeSendingLeavesTheOutcomeKnown`,
    `#streamedBodyEndingBeforeItsFirstByteLeavesTheOutcomeKnown`,
    `#aStreamedRequestLostBeforeItsWholeBodyIsWrittenLeavesTheOutcomeKnown`;
@@ -265,7 +334,12 @@ Enforced by:
    `#aFileFailingWhileAPartIsSentLeavesTheOutcomeKnownAndAborts`,
    `#aPartLostAfterSendingLeavesTheOutcomeKnownAndAborts`,
    `#anUploadsCreateLostOrUnreadableLeavesTheOutcomeKnown`; the soak (every expected
-   `S3ClientException` reports `false`).
+   `S3ClientException` reports `false`). A failed abort:
+   `StreamingUploadStubTest#partFailureAbortsAndAFailedAbortIsAttached`,
+   `#aFileUploadsFailedAbortIsAttachedToTheExceptionItFailsWith` (the file deleted while parts 1
+   and 2 are held, so part 3's open fails, and the abort gets a `500`); without the fix, the
+   exception carries no suppressed failure, as the code attached the abort's to its cause, the
+   file system's (checked 2026-12-14).
 4. The tests of 1 to 3 assert the type, status, code and flag, never a message.
 5. Review only: no test reads the docs.
 6. `ObjectRequestsTest` (the `206` and range tests);
@@ -304,7 +378,9 @@ uploads), on success, every failure path, cancel, close(), undeploy and Vertx.cl
 In this library:
 1. Connections: back in the pool or closed after a success, an error, a cancel, a rejected `206`,
    a body over its limit, `close()`, an undeploy and `Vertx.close()`.
-2. Object streams: consumed or cancelled; a paused stream whose connection closes holds nothing.
+2. Object streams: consumed or cancelled; a paused stream whose connection closes holds nothing;
+   `close()`, an undeploy and `Vertx.close()` fail every stream still open, which closes the
+   connection of one still arriving, and leave its client tracking none.
 3. The caller's source of `putObject(ReadStream)`: paused before any asynchronous step, paused
    while a full part waits, left paused and unread when the upload doesn't start.
 4. File handles: every `AsyncFile` that `putFile` opens is closed on every path.
@@ -339,7 +415,8 @@ Enforced by:
    the pools hold; after closing, no socket and no connection).
 2. `TransportStubTest#aPausedObjectStreamLeaksNothingWhenItsConnectionCloses`,
    `#streamIsHandedOutPausedSoALateConsumerLosesNothing`,
-   `#sendingToAnHttpResponseCancelsTheStreamWhenTheClientDisconnects`.
+   `#sendingToAnHttpResponseCancelsTheStreamWhenTheClientDisconnects`;
+   `ObjectStreamShutdownStubTest` (as R1, case 12).
 3. `StreamingUploadStubTest#invalidArgumentsLeaveTheStreamPausedAndUnread`,
    `#sourceIsPausedWhileAFullPartWaitsForTheUploadInFlight`,
    `#sourceFailureBeforeTheFirstPartSendsNothing`.
@@ -356,11 +433,13 @@ Enforced by:
    event loop of the current context (`ContextInternal.timer`), and `Timer.cancel()` cancels it,
    which removes it from the event loop's queue (Netty 4.2.22). Vert.x's metrics SPI
    (`VertxMetrics`) has no timer hook, and Netty's `SingleThreadEventExecutor.pendingTasks()`
-   doesn't count scheduled tasks. Bounded: `S3ClientImpl.abortAll` cancels it once every abort
-   has finished; otherwise it fires once, after `CLOSE_GRACE_MILLIS` (10 s), and ends the wait.
+   doesn't count scheduled tasks. Bounded: `S3ClientImpl.failAll` cancels it once every abort,
+   and every object stream's failure, has finished; otherwise it fires once, after
+   `CLOSE_GRACE_MILLIS` (10 s), and ends the wait.
    Harmless: it holds only its listener, which completes the close's promise (`tryComplete`, a
-   no-op once the aborts have finished), and it never holds `Vertx.close()`: Netty's event-loop
-   shutdown cancels scheduled tasks (`SingleThreadEventExecutor.confirmShutdown`).
+   no-op once the aborts and the streams' failures have finished), and it never holds
+   `Vertx.close()`: Netty's event-loop shutdown cancels scheduled tasks
+   (`SingleThreadEventExecutor.confirmShutdown`).
 7. `TransportStubTest#abandoningABodyOnItsAnnouncedLengthLogsNothing`,
    `#abandoningABodyAtTheLimitLogsNothing`, `#truncatingAnErrorBodyLogsNothing`,
    `#cancellingAnObjectStreamLogsNothing`, `#rejectingAResponseLogsNothing`, with the control
@@ -2517,6 +2596,29 @@ part uploads. Design decisions (owner, 2026-11-22):
   11. A report-only privacy scan, and one independent review pass of the changes since
       `1.0.0-RC.2` by a fresh session (owner decision, 2026-12-13).
   12. The fixes of their blockers (breaks of R1–R4); the rest is listed for the owner.
+      - The review found four blockers, fixed in one step with two wording fixes (owner decision,
+        2026-12-13), each fix with a test that fails without it:
+        - Closing the client, an undeploy and `Vertx.close()` left an object stream whose whole
+          body had arrived open, and a pipe it fed waiting, forever (R1, case 12).
+        - Once the owner's close had started, a client's operations still sent requests until that
+          close reached the client, and one started from a listener `close()` ran before it
+          returned was sent too (R1, cases 2 and 4).
+        - Object stream methods threw on a closed `Vertx`, and a consumer started once a stream
+          was over could wait forever (R1, cases 11 and 13).
+        - `putFile` attached a failed abort to its exception's cause, not to the exception
+          (R2, case 3).
+        - The wording: an object stream whose whole body has arrived has returned its connection;
+          a buffered request counts as sent once handed to the transport, whatever part of its
+          body went out (R2, case 2).
+      - Internal API (owner decision, 2026-12-14): `CloseFuture.isClosed()` on the owner's close
+        future, the one a refused registration is named by, in `impl.ContextSupport`
+        (`Registration.ownerClosing`). `CloseFuture` is already listed in
+        `PackagePolicyTest.ALLOWED_INTERNAL_TYPES`.
+      - Decided with the fixes (owner decisions, 2026-12-14): on a stream already over, `pipeTo`
+        and a pipe's `to` end their destination first, unless told not to on failure, as Vert.x's
+        pipe does when its source fails; a consumer started after the end fails with "The object
+        stream has already ended"; and `blockingStream()` is overridden, to fail at once on a
+        stream already over and to resume an open one, as `collect` does (R1, case 13).
   13. The release commit and its 15-minute validation soak; then the owner's 8-hour soak
       (gate 5), the `Ceph RGW` and `Release dry run` workflows on `master`, and the release note
       (see "Phase 6 — release checklist"). The tag, its push and publishing wait for the
@@ -2602,6 +2704,13 @@ part uploads. Design decisions (owner, 2026-11-22):
     The `S3Client` javadoc and the manual's "Closing" say not to use a client after its `Vertx`
     is closed, and what its Futures do then; the README's changes in `1.0.0-RC.3` name the calls
     that no longer throw; AGENTS.md records the issue next to the other two.
+  - Object streams (owner decision, 2026-12-13): the client's close fails every stream still open,
+    so a stream of a closed `Vertx` is over. Its methods schedule nothing then, and throw nothing:
+    `cancel()` returns a Future that has succeeded, `collect`, `pipeTo` and a pipe's `to` one that
+    has failed, and `pause`, `resume` and `fetch` do nothing. Before, `exceptionHandler`,
+    `resume`, `fetch`, `collect`, `blockingStream`, `pipeTo` and `pipe` threw the same
+    exception. A failure kept for the next exception handler is never delivered there:
+    `ContextSupport.Caller.tryRunOnContext` leaves it kept when the context rejects the task.
   - Upstream: not a bug. A closed `Vertx` has terminated its event loops, for every Vert.x client
     alike, so there is no upstream report.
   - Removal: none while every Future the client returns is bound to a context of its `Vertx`

@@ -35,6 +35,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.file.AsyncFile;
 import io.vertx.core.file.OpenOptions;
+import io.vertx.core.http.HttpClientResponse;
 import io.vertx.core.http.HttpHeaders;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.streams.ReadStream;
@@ -57,7 +58,8 @@ public final class S3ClientImpl implements S3Client {
   static final int STREAM_PART_SIZE = 8 * 1024 * 1024;
   /**
    * How long closing the client waits for its uploads to be aborted (or to finish, for one already
-   * completing) before it closes the transport, which fails whatever still waits.
+   * completing), and for its open object streams' failures to be delivered, before it closes the
+   * transport, which fails whatever still waits.
    */
   static final long CLOSE_GRACE_MILLIS = 10_000;
   /** Logged once, when a client is created with {@code HttpClientOptions.logActivity} on. */
@@ -77,10 +79,20 @@ public final class S3ClientImpl implements S3Client {
    * thread: that shutdown waits for this.
    */
   private final Promise<Void> constructed;
-  /** The shutdown Future, set by the first close (explicit or by the owner); non-null means closed. */
+  /**
+   * Set first thing by the shutdown (an explicit close, or the owner's): from then on every
+   * operation fails, also while the shutdown runs.
+   */
+  private volatile boolean closing;
+  /** The shutdown Future, set by the first close (explicit or by the owner). */
   private volatile Future<Void> shutdown;
   /** Streamed uploads in progress, aborted when the client closes. Guarded by {@code this} for additions. */
   private final Set<ActiveUpload> uploads = ConcurrentHashMap.newKeySet();
+  /**
+   * Object streams handed out that haven't ended, failed or been cancelled; failed when the client
+   * closes. Guarded by {@code this} for additions.
+   */
+  private final Set<ObjectStreamImpl> streams = ConcurrentHashMap.newKeySet();
   /** {@link #CLOSE_GRACE_MILLIS}, or another value in tests. */
   private final long closeGraceMillis;
 
@@ -287,7 +299,7 @@ public final class S3ClientImpl implements S3Client {
   /** Starts an upload unless the client is closing, registered so that closing aborts it. */
   private Future<String> start(ContextSupport.Caller caller, ActiveUpload upload) {
     synchronized (this) {
-      if (shutdown != null) {
+      if (isClosing()) {
         return caller.failed(S3ClientException.outcomeKnown("The S3 client is closed", null));
       }
       uploads.add(upload);
@@ -624,9 +636,12 @@ public final class S3ClientImpl implements S3Client {
     return transport;
   }
 
-  /** Whether the client is closed (explicitly or by the close hook). For tests. */
+  /**
+   * Whether the client's shutdown has started: closed explicitly, or by its owner's close, which
+   * may call the shutdown later than it starts. For tests.
+   */
   boolean isClosed() {
-    return shutdown != null;
+    return closing;
   }
 
   /**
@@ -658,8 +673,26 @@ public final class S3ClientImpl implements S3Client {
     List<Map.Entry<String, String>> headers = range == null ? List.of() : List.of(Map.entry("Range", range));
     return call(caller, problem, () -> transport.stream(caller, S3Request.object(HttpMethod.GET, bucket, key, headers, null),
         response -> ObjectRequests.partialContentProblem(range, response.statusCode(), response.headers()))
-      .map(response -> new ObjectStreamImpl(vertx, caller, response,
-        ObjectRequests.streamMetadata(response.statusCode(), response.headers()))));
+      .compose(response -> track(caller, response)));
+  }
+
+  /**
+   * Hands out a stream over {@code response}, which closing the client fails until it ends, fails
+   * or is cancelled. Once the client's shutdown has taken its list of open streams, the stream is
+   * failed and released at once instead, and the read fails as the client is closed.
+   */
+  private Future<S3ObjectStream> track(ContextSupport.Caller caller, HttpClientResponse response) {
+    ObjectStreamImpl stream = new ObjectStreamImpl(vertx, caller, response,
+      ObjectRequests.streamMetadata(response.statusCode(), response.headers()), streams::remove);
+    synchronized (this) {
+      if (!closing) {
+        streams.add(stream);
+        return caller.succeeded(stream);
+      }
+    }
+    S3ClientException closed = S3ClientException.outcomeKnown("The S3 client is closed", null);
+    stream.closeByClient(closed);
+    return caller.failed(closed);
   }
 
   private String objectProblem(String bucket, String key) {
@@ -689,13 +722,13 @@ public final class S3ClientImpl implements S3Client {
   }
 
   /**
-   * Runs {@code operation} unless the client is closed or {@code problem} (an argument check)
-   * is set; either way the result is bound to the caller's context. Compose inside
+   * Runs {@code operation} unless the client is closed or closing, or {@code problem} (an argument
+   * check) is set; either way the result is bound to the caller's context. Compose inside
    * {@code operation}, never on the Future returned: once the client's {@code Vertx} is closed,
    * that Future has already failed, and a closed {@code Vertx} may reject a listener at once.
    */
   private <T> Future<T> call(ContextSupport.Caller caller, String problem, Supplier<Future<T>> operation) {
-    if (shutdown != null) {
+    if (isClosing()) {
       return caller.failed(S3ClientException.outcomeKnown("The S3 client is closed", null));
     }
     if (problem != null) {
@@ -705,13 +738,24 @@ public final class S3ClientImpl implements S3Client {
   }
 
   /**
-   * Fails every upload in progress at once (their requests in flight are reset and their multipart
-   * uploads aborted), waits for them for at most the close grace, then closes the transport, which
-   * fails whatever still waits; exactly once, and every caller gets the same shutdown Future. The
-   * owner may call it while the constructor still runs, on another thread: it then waits for the
-   * constructor to end.
+   * Whether operations fail as the client is closed: its shutdown has started, or its owner's
+   * close has, which calls the shutdown, possibly later. So {@code S3Client.create} never returns a
+   * client that works while its owner closes.
+   */
+  private boolean isClosing() {
+    return closing || registration.ownerClosing();
+  }
+
+  /**
+   * Fails every operation from now on, then every object stream still open and every upload in
+   * progress at once (their requests in flight are reset and their multipart uploads aborted),
+   * waits for them for at most the close grace, then closes the transport, which fails whatever
+   * still waits; exactly once, and every caller gets the same shutdown Future. The owner may call
+   * it while the constructor still runs, on another thread: it then waits for the constructor to
+   * end.
    */
   private Future<Void> shutdown() {
+    closing = true;
     Future<Void> current = shutdown;
     if (current != null) {
       return current;
@@ -733,22 +777,38 @@ public final class S3ClientImpl implements S3Client {
     if (transport == null) {
       return ContextSupport.capture(vertx).succeeded(null);
     }
-    List<ActiveUpload> active = List.copyOf(uploads);
-    return active.isEmpty() ? transport.close() : abortAll(active).transform(ar -> transport.close());
+    // Nothing is added once closing is set: what each list holds now is all there will be
+    List<ObjectStreamImpl> open;
+    List<ActiveUpload> active;
+    synchronized (this) {
+      open = List.copyOf(streams);
+      active = List.copyOf(uploads);
+    }
+    return open.isEmpty() && active.isEmpty() ? transport.close()
+      : failAll(open, active).transform(ar -> transport.close());
   }
 
   /**
-   * Fails every upload in {@code active}; the Future completes once all have finished, or when the
-   * close grace has passed. The grace is a Vert.x {@link Timer}, which, unlike {@code setTimer},
-   * isn't cancelled when the context it was created on is undeployed.
+   * Fails every object stream in {@code open} and every upload in {@code active}; the Future
+   * completes once each stream's failure has been delivered on its context and each upload has
+   * finished, or when the close grace has passed. The grace is a Vert.x {@link Timer}, which,
+   * unlike {@code setTimer}, isn't cancelled when the context it was created on is undeployed.
    */
-  private Future<Void> abortAll(List<ActiveUpload> active) {
+  private Future<Void> failAll(List<ObjectStreamImpl> open, List<ActiveUpload> active) {
     Promise<Void> done = ContextSupport.capture(vertx).promise();
     Timer grace = vertx.timer(closeGraceMillis, TimeUnit.MILLISECONDS);
     grace.onSuccess(v -> done.tryComplete());
-    AtomicInteger pending = new AtomicInteger(active.size());
+    List<Future<Void>> failing = new ArrayList<>(open.size() + active.size());
+    for (ObjectStreamImpl stream : open) {
+      failing.add(stream.closeByClient(
+        S3ClientException.outcomeKnown("The S3 client was closed during the download", null)));
+    }
     for (ActiveUpload upload : active) {
-      upload.abortOnClose().onComplete(ar -> {
+      failing.add(upload.abortOnClose());
+    }
+    AtomicInteger pending = new AtomicInteger(failing.size());
+    for (Future<Void> failed : failing) {
+      failed.onComplete(ar -> {
         if (pending.decrementAndGet() == 0) {
           grace.cancel();
           done.tryComplete();

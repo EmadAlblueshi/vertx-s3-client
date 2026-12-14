@@ -9,7 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -21,12 +23,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
 
 import io.github.emadalblueshi.vertx.s3.NettyLeakCheck;
 import io.github.emadalblueshi.vertx.s3.S3Client;
+import io.github.emadalblueshi.vertx.s3.S3ClientException;
 import io.github.emadalblueshi.vertx.s3.S3ClientOptions;
 import io.github.emadalblueshi.vertx.s3.S3Credentials;
 import io.github.emadalblueshi.vertx.s3.context.CallerContext;
 import io.github.emadalblueshi.vertx.s3.context.CallerKind;
 import io.vertx.core.AsyncResult;
 import io.vertx.core.Closeable;
+import io.vertx.core.Completable;
 import io.vertx.core.Context;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
@@ -60,7 +64,8 @@ import io.vertx.junit5.VertxTestContext;
  * started, creating a client fails with nothing created, as Vert.x's metrics SPI counts: on the
  * context of an undeployed verticle, or outside the verticles of a closing or closed
  * {@code Vertx}. A close that starts while a client is being created waits for it, then closes
- * it, and a failure after the registration leaves nothing registered. In a verticle's
+ * it; while another hook holds that close, the client is returned with every operation failing as
+ * closed. A failure after the registration leaves nothing registered. In a verticle's
  * {@code stop()}, while its {@code Vertx} closes, the owner is still open.
  */
 @ExtendWith(NettyLeakCheck.class)
@@ -404,6 +409,147 @@ class S3ClientImplRegistrationTest {
           () -> assertEquals("", netty.get().logged(), "what Netty logged"));
         testContext.completeNow();
       })));
+  }
+
+  @Test
+  void aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperationOnAnEventLoop(Vertx vertx,
+                                                                                         VertxTestContext testContext) {
+    aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperation(vertx, CallerKind.EVENT_LOOP, testContext);
+  }
+
+  @Test
+  void aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperationOnAWorker(Vertx vertx,
+                                                                                     VertxTestContext testContext) {
+    aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperation(vertx, CallerKind.WORKER, testContext);
+  }
+
+  @Test
+  @Tag("virtual-threads")
+  void aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperationOnAVirtualThread(Vertx vertx,
+                                                                                            VertxTestContext testContext) {
+    aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperation(vertx, CallerKind.VIRTUAL_THREAD, testContext);
+  }
+
+  @Test
+  void aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperationOnANonVertxThread(Vertx vertx,
+                                                                                             VertxTestContext testContext) {
+    aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperation(vertx, CallerKind.NON_VERTX_THREAD,
+      testContext);
+  }
+
+  /**
+   * The close of a {@code Vertx} starts, on a thread of its own, while a client is being created
+   * outside its verticles, and a hook registered before the client's holds that close: the
+   * {@code Vertx}'s close future closes its hooks one after the other, in the order of a
+   * {@code HashMap}, where a hook whose hash code is 0 comes first. So when {@code create}
+   * returns, the close hasn't reached the client's hook, and the client's shutdown hasn't started.
+   * Still every operation has failed at once as the client is closed, before any request: the
+   * endpoint refuses connections, which would fail it otherwise. Once the hook ahead lets the
+   * close go on, it reaches the client, which closes its HTTP client. Waiting for the close to
+   * reach the hook ahead is brief, even on an event loop: the close runs on its own thread.
+   */
+  private static void aClientCreatedWhileAnotherHookHoldsItsVertxsCloseFailsEveryOperation(
+    Vertx vertx, CallerKind kind, VertxTestContext testContext) {
+    HttpClientCount clients = new HttpClientCount();
+    VertxInternal real = (VertxInternal) metered(clients);
+    HookAhead ahead = new HookAhead();
+    real.closeFuture().add(ahead);
+    // Completed once the close has run every hook: until the hook ahead lets it go on, the closer is held in it
+    Promise<Void> closed = Promise.promise();
+    Vertx closing = new VertxWrapper(real) {
+      @Override
+      public HttpClientAgent createHttpClient(HttpClientOptions httpOptions, PoolOptions poolOptions) {
+        HttpClientAgent created = delegate.createHttpClient(httpOptions, poolOptions);
+        new Thread(() -> delegate.close().onComplete(closed), "closer").start();
+        ahead.awaitHeld();
+        return created;
+      }
+    };
+    AtomicBoolean shutDownAtReturn = new AtomicBoolean(true);
+    Map<String, Future<?>> calls = new LinkedHashMap<>();
+    CallerContext.deploy(vertx, kind)
+      .compose(caller -> createdBy(caller, () -> {
+          S3ClientImpl client = (S3ClientImpl) S3Client.create(closing, OPTIONS);
+          shutDownAtReturn.set(client.isClosed());
+          S3ClientImplLifecycleTest.METHODS.forEach((name, method) -> {
+            if (!name.equals("close")) {
+              calls.put(name, method.apply(client));
+            }
+          });
+          return client;
+        })
+        .compose(created -> {
+          ahead.release();
+          return created.succeeded() ? closed.future().map(v -> created) : Future.succeededFuture(created);
+        })
+        .compose(created -> caller.undeploy().map(created)))
+      .onComplete(testContext.succeeding(created -> testContext.verify(() -> {
+        assertAll(
+          () -> assertNull(created.cause(), "what creating the client threw"),
+          () -> assertTrue(ahead.held, "the close reached the hook ahead of the client's"),
+          () -> assertFalse(shutDownAtReturn.get(), "the close hadn't reached the client's hook yet"),
+          () -> assertEquals(S3ClientImplLifecycleTest.METHODS.size() - 1, calls.size(), "every operation was called"),
+          () -> assertAll(calls.entrySet().stream().map(call -> () -> {
+            Future<?> future = call.getValue();
+            assertTrue(future.isComplete(), () -> call.getKey() + " failed at once");
+            S3ClientException failure = assertInstanceOf(S3ClientException.class, future.cause(), call.getKey());
+            assertEquals("The S3 client is closed", failure.getMessage(), call.getKey());
+            assertFalse(failure.isOutcomeUnknown(), () -> call.getKey() + ": nothing was sent");
+          })),
+          () -> assertTrue(((S3ClientImpl) created.result()).isClosed(), "the close reached the client"),
+          () -> assertEquals(1, clients.created.get(), "HTTP clients created"),
+          () -> assertEquals(1, clients.closed.get(), "HTTP clients closed"));
+        testContext.completeNow();
+      })));
+  }
+
+  /**
+   * A close hook that its close future closes before any other: its hash code is 0, so it comes
+   * first in the {@code HashMap} the close future iterates. It holds the close, on the closing
+   * thread, until released.
+   */
+  private static final class HookAhead implements Closeable {
+    private final java.util.concurrent.CountDownLatch reached = new java.util.concurrent.CountDownLatch(1);
+    private final java.util.concurrent.CountDownLatch released = new java.util.concurrent.CountDownLatch(1);
+    volatile boolean held;
+
+    @Override
+    public void close(Completable<Void> completion) {
+      held = true;
+      reached.countDown();
+      try {
+        released.await(30, java.util.concurrent.TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      completion.succeed();
+    }
+
+    /** Waits for the close to reach this hook; the timeout only turns a hang into a failure. */
+    void awaitHeld() {
+      try {
+        if (!reached.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
+          throw new AssertionError("the close never reached the hook ahead");
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new AssertionError(e);
+      }
+    }
+
+    void release() {
+      released.countDown();
+    }
+
+    @Override
+    public int hashCode() {
+      return 0;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      return this == other;
+    }
   }
 
   /**

@@ -14,19 +14,28 @@ import io.vertx.core.streams.ReadStream;
  * <p>
  * The stream is handed out <strong>paused</strong>: no data flows until you set a handler and
  * call {@link #resume()} or {@link #fetch(long)}, or consume it with {@code pipeTo} (e.g. to an
- * {@code AsyncFile}), a {@linkplain #pipe() pipe} or {@code collect}, which resume it. Its
- * handlers run on the context that called {@code getObjectStream}. The Futures of
- * {@code pipeTo}, {@code collect} and a {@linkplain #pipe() pipe}'s {@code to} complete on the
- * context that calls them, as {@link #cancel()}'s does, even when the destination belongs to
- * another context. A failure while reading is reported to the
+ * {@code AsyncFile}), a {@linkplain #pipe() pipe}, {@code collect} or {@code blockingStream},
+ * which resume it. Vert.x allows a blocking stream only on a non-Vert.x thread or a Vert.x virtual
+ * thread. The stream's handlers run on the context that called {@code getObjectStream}. The
+ * Futures of {@code pipeTo}, {@code collect} and a {@linkplain #pipe() pipe}'s {@code to} complete
+ * on the context that calls them, as {@link #cancel()}'s does, even when the destination belongs
+ * to another context. A failure while reading is reported to the
  * {@linkplain #exceptionHandler exception handler} as an {@link S3ClientException}. One that occurs
  * before an exception handler is set, such as a connection lost while the stream waits paused, is
- * reported, once, to the next one set: a {@code pipeTo}, {@code collect} or
- * {@linkplain #pipe() pipe} started afterwards fails with it instead of waiting.
+ * reported, once, to the next one set. Once the stream has failed, been cancelled or ended, a
+ * {@code pipeTo}, {@code collect}, {@linkplain #pipe() pipe} or {@code blockingStream} started
+ * afterwards fails at once instead of waiting: with that failure, or, after the end, with an
+ * {@link S3ClientException} saying the stream has already ended.
  * <p>
- * <strong>Consume or cancel it.</strong> Until the stream ends, it holds a pooled HTTP
- * connection. A stream you don't read to the end must be {@linkplain #cancel() cancelled};
- * otherwise it keeps its connection until an idle timeout or the server closes it.
+ * <strong>Consume or cancel it.</strong> While its body is still arriving, the stream holds a
+ * pooled HTTP connection: a stream you don't read to the end must be
+ * {@linkplain #cancel() cancelled}, or it keeps its connection until an idle timeout or the
+ * server closes it. Once the whole body has arrived, read or not, the connection is back in the
+ * pool, and the stream holds only what arrived.
+ * <p>
+ * Closing the client, undeploying the verticle that created it or closing its {@code Vertx} fails
+ * every stream that hasn't ended, failed or been cancelled, also one whose whole body has arrived,
+ * with an {@link S3ClientException}: see {@link S3Client#close()}.
  * <p>
  * To send it as an {@code HttpServerResponse}, pipe it with {@code endOnFailure(false)}, and if
  * the stream fails, cancel the response, so the HTTP client sees the body cut short:

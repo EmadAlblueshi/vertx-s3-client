@@ -75,6 +75,25 @@ Vert.x's `RejectedExecutionException`.
 `copyObject` and `close()` no longer throw Vert.x's `RejectedExecutionException` there: like every
 other method, each returns a `Future` that has already completed. Its listeners still can't run with
 a default `Vertx`, so don't use a client after its `Vertx` is closed (see the manual's "Closing").
+* *Fixed: closing left an object stream open.* With `1.0.0-RC.1` and `1.0.0-RC.2`, closing the
+client, undeploying its verticle or closing its `Vertx` left an object stream whose whole body had
+arrived open, unread, so a pipe it fed never completed, and failed one still arriving only through
+its connection's close. Every object stream that hasn't ended, failed or been cancelled now fails
+once, with an `S3ClientException` "The S3 client was closed during the download", before the close
+completes.
+* *Fixed: object stream methods that waited forever or threw.* Once an object stream has ended,
+failed or been cancelled, `collect`, `pipeTo`, a pipe's `to` and `blockingStream` fail at once,
+where they used to wait forever after an end or a failure already reported, and none of its
+methods throws on a closed `Vertx`. `blockingStream` also resumes the stream, as `collect` does:
+over a stream from `getObjectStream`, which is handed out paused, it used to wait forever.
+* *Fixed: operations of a client whose owner is closing.* Once the verticle or the `Vertx` that owns
+a client has started closing, or the client's own close has, its operations fail with
+"The S3 client is closed", even before the close reaches the client; they used to send their
+requests until then.
+* *Fixed: `putFile` attached a failed abort to the cause.* When a `putFile` fails because of its
+file and the abort fails too, the abort's failure is now attached as suppressed to the
+`S3ClientException` the upload fails with, as for `putObject` from a stream; it used to be attached
+to the exception's cause.
 * *Memory headroom:* "Running in Kubernetes" now asks for at least 768 MiB between the heap's
 maximum and the container's limit, where it asked for 512 MiB, from the peak measured in
 `1.0.0-RC.2`'s soak test.
@@ -285,11 +304,11 @@ come on top. The 8-hour soak test of `1.0.0-RC.3` re-checks these figures before
 `-XX:MaxDirectMemorySize` caps only Netty's buffers.
 
 *Connection pool.* A request holds a pooled connection while it runs, an object stream until it is
-read to the end or cancelled, and `putFile` two at a time. Vert.x pools 5 connections per host by
-default and queues the requests beyond them without limit. Size `getPoolOptions().setHttp1MaxSize`
-for the transfers you run at once, and set `setMaxWaitQueueSize` to fail fast instead of queueing
-without bound. With virtual-hosted-style addressing each bucket is a separate host, with its own
-pool.
+read to the end or cancelled, or its whole body has arrived, and `putFile` two at a time. Vert.x
+pools 5 connections per host by default and queues the requests beyond them without limit. Size
+`getPoolOptions().setHttp1MaxSize` for the transfers you run at once, and set `setMaxWaitQueueSize`
+to fail fast instead of queueing without bound. With virtual-hosted-style addressing each bucket is
+a separate host, with its own pool.
 
 *Timeouts.* Set an idle timeout in production: it's what bounds a request whose server or network
 goes silent. Neither Vert.x nor the client sets one, so without it such a request waits until the
@@ -307,15 +326,15 @@ while the client closes (see "Graceful shutdown").
 
 *Graceful shutdown.* A client created in a verticle is closed when the verticle is undeployed, and
 any other client when its `Vertx` instance is closed, so closing Vert.x on `SIGTERM` closes the
-client. Closing aborts the streamed and file uploads still running (except one already completing)
-and waits at most 10 seconds for the aborts: the uploads fail, and leave no parts behind unless an
-abort didn't finish in time. Stop taking new work first (fail the readiness probe, stop the HTTP
-server), let the transfers in flight finish within `terminationGracePeriodSeconds`, then close. A
-cleanup job using `listMultipartUploads` finds the multipart uploads left behind: presigned uploads
-whose completion was interrupted, and uploads whose abort didn't finish in time. An upload that
-fails, or is cut off, while the storage or the network has stopped taking its data keeps its
-connection until the idle timeout or the server closes it, and closing Vert.x waits for that (a
-known issue of Vert.x 5.2.3 and 5.2.4).
+client. Closing aborts the streamed and file uploads still running (except one already completing),
+fails the object streams still open, and waits at most 10 seconds for the aborts: the uploads fail,
+and leave no parts behind unless an abort didn't finish in time. Stop taking new work first (fail
+the readiness probe, stop the HTTP server), let the transfers in flight finish within
+`terminationGracePeriodSeconds`, then close. A cleanup job using `listMultipartUploads` finds the
+multipart uploads left behind: presigned uploads whose completion was interrupted, and uploads whose
+abort didn't finish in time. An upload that fails, or is cut off, while the storage or the network
+has stopped taking its data keeps its connection until the idle timeout or the server closes it, and
+closing Vert.x waits for that (a known issue of Vert.x 5.2.3 and 5.2.4).
 
 *Endpoints.* The client can reach the storage at an in-cluster address while presigned URLs point
 to the public one: set `setPublicEndpoint`. The URL's host is signed, so an ingress or proxy in
