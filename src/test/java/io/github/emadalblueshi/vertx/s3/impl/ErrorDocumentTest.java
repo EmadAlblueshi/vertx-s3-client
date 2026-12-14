@@ -47,8 +47,7 @@ class ErrorDocumentTest {
 
   @Test
   void rgwStyleErrorWithoutMessage() {
-    // Ceph RGW-style shape (as used by S3-compatible services such as DigitalOcean Spaces):
-    // no Message, BucketName instead of Resource. Constructed, not captured.
+    // Ceph RGW-style shape: no Message, BucketName instead of Resource. Constructed, not captured.
     ErrorDocument error = parse("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchBucket</Code>"
       + "<BucketName>missing</BucketName><RequestId>tx00000a1b2c3d4e5f6</RequestId><HostId>abc-nyc3</HostId></Error>");
     assertEquals("NoSuchBucket", error.code());

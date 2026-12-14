@@ -157,7 +157,8 @@ revamp roadmap, phases and recorded decisions. Follow it; when it and this file 
 **Releases:** a version is published only once it passes the gates in the "1.0.0 release gates"
 section of [`docs/REVAMP_PLAN.md`](docs/REVAMP_PLAN.md). Release candidates are versioned
 `1.0.0-RC.N` and tagged `v1.0.0-RC.N` (owner decision, 2026-12-02): `1.0.0-RC.1` (Vert.x 5.2.3)
-was released on 2026-12-03, and `1.0.0-RC.2` (CopyObject, Vert.x 5.2.3) on 2026-12-11.
+was released on 2026-12-03, and `1.0.0-RC.2` (CopyObject, Vert.x 5.2.3) was tagged on 2026-12-11
+and published on 2026-12-13.
 `1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
 `S3ClientException.isOutcomeUnknown()`, then `1.0.0` (owner decisions, 2026-12-04 and
 2026-12-11).
@@ -203,7 +204,7 @@ and any addition to the public API means a new RC.
   maintained MinIO fork with the same S3 API, `MINIO_*` env vars and `/minio/health` routes.
   Upstream MinIO community edition no longer publishes images.
 - Opt-in second test backend: **Ceph RGW** (its image and tag under "Test servers" in the library
-  profile), the S3 gateway DigitalOcean Spaces is built on. The test-only bootstrap
+  profile), Ceph's S3 gateway. The test-only bootstrap
   `src/test/resources/ceph/rados-rgw.sh` starts a single-node RADOS cluster (memstore) and one
   radosgw serving HTTP and HTTPS (owner decision, 2026-11-22).
 
@@ -898,8 +899,8 @@ and any addition to the public API means a new RC.
   its ETag against `headObject`'s and its `Last-Modified` to the second; a failed copy is checked
   to have stored nothing. A multipart source's ETag and the bucket that `NoSuchKey` and a missing
   source bucket's `NoSuchBucket` name are explicit expectations: Silo's by default, overridden for
-  Ceph, and kept for External, unverified until gate 7 runs the external profile against real
-  Spaces (owner decision, 2026-12-04).
+  Ceph, and kept for External, unverified until gate 7 runs the external profile against a real
+  S3-compatible production service (owner decision, 2026-12-04).
 - Log redaction (owner decision, 2026-11-25): `LogRedactionStubTest` (no Docker) holds the
   control: with `logActivity` on, the capture of everything logged at every level
   (`VertxLogCapture.everything()`) sees Netty's hex dump with the `Authorization` value and the

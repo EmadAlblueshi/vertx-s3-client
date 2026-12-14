@@ -10,7 +10,7 @@ import java.util.Map;
  *   <li>AWS: {@code Code}, {@code Message}, {@code RequestId}, {@code HostId}, and often
  *   {@code Resource}, {@code Key}, {@code BucketName}, or {@code Endpoint} for redirects.</li>
  *   <li>MinIO-compatible servers (Silo) add {@code Region}.</li>
- *   <li>Ceph RGW-based servers (e.g. DigitalOcean Spaces) may leave {@code Message} empty.</li>
+ *   <li>Ceph RGW-based servers may leave {@code Message} empty.</li>
  * </ul>
  * So every field may be {@code null}. Leaf elements other than the five standard ones are kept,
  * in order, in {@link #details()}.

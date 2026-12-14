@@ -8,7 +8,7 @@ import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
 
 /**
- * Testcontainers wrapper for Ceph RGW, the S3 gateway DigitalOcean Spaces is built on: the
+ * Testcontainers wrapper for Ceph RGW, Ceph's S3 gateway: the
  * official {@code quay.io/ceph/ceph} image, started by the test-only bootstrap
  * {@code ceph/rados-rgw.sh} as a single-node RADOS cluster (one monitor, one in-memory memstore
  * OSD) with one radosgw serving HTTP and HTTPS at once. Ready in about 15 s once the image is

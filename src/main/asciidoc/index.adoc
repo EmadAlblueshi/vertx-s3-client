@@ -607,21 +607,21 @@ accepts any size up to S3's 5 GiB.
 signed: a chunked body has no `Content-Length`, so the server rejects it (Silo answers 411
 `MissingContentLength`, Ceph RGW 403 `SignatureDoesNotMatch`). HTTP clients set the header for a
 body of known size; a streamed upload must set it explicitly (e.g. OkHttp's
-`RequestBody.contentLength()`, Dart's `StreamedRequest.contentLength`). Browsers compute it from
-the body: `Content-Length` is a forbidden header name in `fetch` and `XMLHttpRequest`, so browser
-code sends the other returned headers and leaves it out. It needs no CORS entry.
+`RequestBody.contentLength()`). Browsers compute it from the body: `Content-Length` is a forbidden
+header name in `fetch` and `XMLHttpRequest`, so browser code sends the other returned headers and
+leaves it out. It needs no CORS entry.
 * *Use unique keys chosen by the backend*, e.g. with a UUID. A presigned `PUT` replaces any object
 with the same key; there is no overwrite protection.
-* *Send signed headers byte for byte, and the body as bytes.* Some HTTP clients change headers: Dart's
-`http` package, for example, adds `; charset=utf-8` to the `Content-Type` of a string body, which
-the server then rejects. Without options only `Host` is signed, so the uploader may send any
+* *Send signed headers byte for byte, and the body as bytes.* Some HTTP clients change headers,
+for example by adding `; charset=utf-8` to the `Content-Type` of a string body, which the server
+then rejects. Without options only `Host` is signed, so the uploader may send any
 `Content-Type`, which S3 stores and serves back: treat it as untrusted input.
 * *Private documents*: sign `Cache-Control: no-store`, and point URLs at the storage endpoint, not
 at a CDN-proxied domain, which may cache the response and serve it to others.
-* *Browser uploads* (e.g. Flutter web) are cross-origin requests: the bucket needs a CORS rule that
-allows your app's origin, the `PUT` method and the headers it sends, including `Content-Type` and
-`Content-MD5` when they are signed. Configure it with your storage provider's tools; this library
-doesn't manage it. Native mobile apps don't need one.
+* *Browser uploads* are cross-origin requests: the bucket needs a CORS rule that allows your app's
+origin, the `PUT` method and the headers it sends, including `Content-Type` and `Content-MD5` when
+they are signed. Configure it with your storage provider's tools; this library doesn't manage it.
+Native mobile apps don't need one.
 
 == Multipart uploads
 

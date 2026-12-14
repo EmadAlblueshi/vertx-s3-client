@@ -396,11 +396,11 @@ published before these gates pass, and the first published version is `1.0.0-RC.
   is that of the commit "Send streamed upload parts as the source's own chunks"; the release commit
   adds only the version. The 8-hour soak ran on the release commit itself, which was tagged once
   the soak passed (see "Phase 6 — release checklist").
-- `1.0.0-RC.2` was released on 2026-12-11, on Vert.x 5.2.3, adding CopyObject (owner decision,
-  2026-12-04). Its code is that of the commit "Deliver an object stream's failure to the next
-  exception handler"; the release commit adds only the version. The 8-hour soak ran on the
-  release commit, which was tagged once the soak and the workflows had passed (see "Phase 6 —
-  release checklist").
+- `1.0.0-RC.2` was tagged on 2026-12-11 and published on 2026-12-13, on Vert.x 5.2.3, adding
+  CopyObject (owner decision, 2026-12-04). Its code is that of the commit "Deliver an object
+  stream's failure to the next exception handler"; the release commit adds only the version. The
+  8-hour soak ran on the release commit, which was tagged once the soak and the workflows had
+  passed (see "Phase 6 — release checklist").
 - `1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
   `S3ClientException.isOutcomeUnknown()`, with its own soak (owner decisions, 2026-12-04 and
   2026-12-11; see "Release sequence after 1.0.0-RC.1").
@@ -440,8 +440,8 @@ published before these gates pass, and the first published version is `1.0.0-RC.
    `1.0.0-RC.1`'s on Vert.x 5.2.3 with the streamed-upload part-buffer fix, `1.0.0-RC.2`'s with
    CopyObject, still on 5.2.3, and `1.0.0-RC.3`'s after the Vert.x 5.2.4 bump (owner decision,
    2026-12-04).
-6. **Ceph RGW suites pass:** the shared suites against the opt-in Ceph RGW backend, the gateway
-   DigitalOcean Spaces is built on (the `Ceph RGW` workflow, or
+6. **Ceph RGW suites pass:** the shared suites against the opt-in Ceph RGW backend (the
+   `Ceph RGW` workflow, or
    `S3_TEST_CEPH=true mvn test -Dtest='S3Client*CephTest,S3Client*CephTlsTest' -Dsurefire.failIfNoSpecifiedTests=false`)
    (owner decision, 2026-11-22).
 
@@ -457,12 +457,13 @@ decisions, 2026-12-13); gates 7 and 8 keep their numbers.
 
 `1.0.0-RC.1` met gates 1 to 6 and was released on 2026-12-03 (see "Phase 6 — release checklist").
 Gate 6 rested on a local run of its code: the workflow hadn't run yet. `1.0.0-RC.2` met gates 1 to
-6 and was released on 2026-12-11, gate 6 through the `Ceph RGW` workflow on its release commit.
+6, gate 6 through the `Ceph RGW` workflow on its release commit; it was tagged on 2026-12-11 and
+published on 2026-12-13.
 
 **Gates for `1.0.0`:**
 
-7. **External profile green against real Spaces** in both addressing styles (see the Phase 6
-   release checklist for the commands).
+7. **External profile green against a real S3-compatible production service** in both
+   addressing styles (see the Phase 6 release checklist for the commands).
 8. **Real-world use for 1–2 weeks with no API change.** The library runs in a staging
    deployment on Kubernetes, including presigned browser and mobile uploads. Any API change
    means a new RC and restarts the clock. To evaluate during Kubernetes staging (owner decision,
@@ -497,9 +498,10 @@ first, verified with `mvn verify`, committed by the owner, decisions recorded he
 7. Release `1.0.0-RC.1` once that soak passes, tagging the soaked commit, by the steps in "Phase 6 —
    release checklist": released on 2026-12-03.
 
-`1.0.0-RC.2`, CopyObject on Vert.x 5.2.3, was released on 2026-12-11. `1.0.0-RC.3` follows with
-the Vert.x 5.2.4 bump, the range metadata and `S3ClientException.isOutcomeUnknown()`, with its
-own soak (owner decisions, 2026-12-04 and 2026-12-11). `1.0.0` then waits for gates 7 and 8.
+`1.0.0-RC.2`, CopyObject on Vert.x 5.2.3, was tagged on 2026-12-11 and published on 2026-12-13.
+`1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
+`S3ClientException.isOutcomeUnknown()`, with its own soak (owner decisions, 2026-12-04 and
+2026-12-11). `1.0.0` then waits for gates 7 and 8.
 
 **After 1.0.0:**
 - An API compatibility check (japicmp or revapi) in CI.
@@ -522,7 +524,7 @@ A1–A6. They were R1–R6 until 2026-12-03, renamed everywhere they are referen
 clash with the core principles R1–R4 when those land in the repository (owner decisions,
 2026-12-02 and 2026-12-03).
 
-**Not needed for 1.0:** a Spaces CI job, more backends, retries, extra options.
+**Not needed for 1.0:** a CI job for the external profile, more backends, retries, extra options.
 
 ## Context
 *History (2026-11-20): the sections from "Context" to "Step 2", and from "Decision questions" to
@@ -709,7 +711,7 @@ No own threads, executors, `CompletableFuture`, or static `Vertx` instances exis
   - No special-character keys.
   - No error mapping for HEAD/304.
   - No tests of concurrent operations.
-  - No Spaces smoke test.
+  - No smoke test against a real S3 service.
   - Integration tests run under surefire even though failsafe is configured, and there are no `*IT` classes.
   - The large-image test file (12.7 MB, three parts) is committed to the repo.
 
@@ -940,12 +942,13 @@ support.
   2. (3.5c) Integration tests in the presign suite (Silo, Silo-TLS, External): a wrong or missing
      signed `Content-Type` and `Content-MD5` are rejected, a body that doesn't match its
      `Content-MD5` is rejected, and GET overrides appear in the response headers, including a
-     non-ASCII file name. The external suite asserts the same, so gate 7 checks Spaces.
+     non-ASCII file name. The external suite asserts the same, so gate 7 checks them against a
+     real S3-compatible production service.
   3. (3.5d) Manual and README: options, `S3PresignedRequest`, and the rules (a PUT can't enforce
      a maximum size, so verify with `headObject`, while `Content-MD5` pins the exact bytes; unique
      backend-chosen keys instead of overwrite protection; `no-store` and the storage endpoint, not
-     a CDN-proxied domain, for private documents; send bytes with the exact `Content-Type`, e.g.
-     Dart's `http` adds `; charset=...` to string bodies; CORS must allow the signed headers).
+     a CDN-proxied domain, for private documents; send bytes with the exact `Content-Type`, as
+     some HTTP clients add `; charset=...` to string bodies; CORS must allow the signed headers).
 
 ### Presign options — step 4d: signed Content-Length (owner decision D6, 2026-11-23)
 Extends D5 and step 3.6. Details (why, signing order, validation, backend probe): "Presigned
@@ -1075,9 +1078,9 @@ Order rationale: options come before the transport, which consumes them (endpoin
 - **Abandoned streams (owner answer).** An abandoned `getObjectStream` stream must not leak a pooled connection. The returned stream type gets one small cancel method that resets the request and releases the connection. The docs say the stream must be consumed or cancelled. The exact shape is proposed in the step 6 diff.
 
 ### Phase 2 — step 7: external backend profile (2026-11-20)
-- **PENDING, now gate 7 (owner has no Spaces account yet, 2026-11-20):** Run the external profile against real Spaces before `1.0.0` (the release candidates don't need it), in both addressing styles:
+- **PENDING, now gate 7:** Run the external profile against a real S3-compatible production service before `1.0.0` (the release candidates don't need it), in both addressing styles:
   ```
-  export S3_ENDPOINT=https://<region>.digitaloceanspaces.com
+  export S3_ENDPOINT=https://<host>
   export S3_REGION=<region>
   export S3_ACCESS_KEY=<key>
   read -rs S3_SECRET_KEY && export S3_SECRET_KEY
@@ -1085,11 +1088,10 @@ Order rationale: options come before the transport, which consumes them (endpoin
   S3_PATH_STYLE=false mvn test -Dtest='S3Client*ExternalTest' -Dsurefire.failIfNoSpecifiedTests=false
   unset S3_ENDPOINT S3_REGION S3_ACCESS_KEY S3_SECRET_KEY
   ```
-  Unverified until then: LocationConstraint, UNSIGNED-PAYLOAD on Spaces, virtual-hosted addressing, dot-segment and leading-slash key behavior.
-- **External backend target:** the external profile will run against DigitalOcean Spaces, which is
-  built on Ceph RGW. That covers Ceph-specific behavior, so no Ceph or SeaweedFS container is
-  planned. *(Superseded on 2026-11-22: Ceph RGW became an opt-in container backend; see
-  "Ceph RGW test backend".)*
+  Unverified until then: LocationConstraint, UNSIGNED-PAYLOAD on that service, virtual-hosted addressing, dot-segment and leading-slash key behavior.
+- **External backend target:** the external profile, against a real service, was to cover how
+  servers other than Silo behave, so no Ceph or SeaweedFS container is planned. *(Superseded on
+  2026-11-22: Ceph RGW became an opt-in container backend; see "Ceph RGW test backend".)*
 - **Running it:** set `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY` and `S3_SECRET_KEY`, then `mvn test -Dtest='S3Client*ExternalTest' -Dsurefire.failIfNoSpecifiedTests=false`. Optional, test-only `S3_PATH_STYLE=false` runs the same suites with virtual-hosted-style addressing (owner decision; the default stays path-style). No Docker is needed: the external suites don't start containers. A full `mvn verify` with the variables set runs them too.
 - **What the external suites expect:** AWS semantics. Keys with empty, `.` or `..` segments round-trip, and `/x` and `x` are distinct objects. A backend that behaves otherwise fails exactly those tests, naming the server's error. That is how differences are reported.
 - **New finding: Silo strips a leading `/` from keys** (verified): `/x` and `x` are the same object. On AWS they are distinct. The Silo subclasses expect this (`stripsLeadingSlash`).
@@ -1223,7 +1225,8 @@ Done in a separate **BREAKING** commit between steps 5 and 6, which revised deci
 - **Missing signed header:** Silo (like MinIO) answers 400 `AccessDenied` ("There were headers
   present in the request which were not signed"); AWS is expected to answer 403
   `SignatureDoesNotMatch`. The presign suite makes it an explicit expectation per backend; the
-  External subclass keeps the AWS default, so gate 7 checks it against Spaces.
+  External subclass keeps the AWS default, so gate 7 checks it against a real S3-compatible
+  production service.
 - **Confirmed on Silo (HTTP and HTTPS):** a wrong signed header value (including an added
   `; charset=utf-8`) is 403 `SignatureDoesNotMatch`; the signed `Content-MD5` with other bytes is
   400 `BadDigest`; GET overrides, including an RFC 8187 `filename*`, come back exactly.
@@ -1747,8 +1750,8 @@ part uploads. Design decisions (owner, 2026-11-22):
     workload.
   - Docs: a manual section, a compiling example, the README, AGENTS.md and this plan.
   - Release: the release commit, its 8-hour soak, the `Release dry run` and `Ceph RGW` workflows
-    on `master`, the tag `v1.0.0-RC.2`, then publishing. Released on 2026-12-11 (see "Phase 6 —
-    release checklist").
+    on `master`, the tag `v1.0.0-RC.2`, then publishing. Tagged on 2026-12-11 and published on
+    2026-12-13 (see "Phase 6 — release checklist").
   - Status: design approved on 2026-12-04 (owner decision), with these choices:
     - A missing source or destination bucket is `404 NoSuchBucket`. Servers differ in which
       bucket the error names (Silo the missing one, Ceph RGW always the destination), so the
@@ -1805,9 +1808,10 @@ part uploads. Design decisions (owner, 2026-11-22):
     that `NoSuchKey` and a missing source bucket's `NoSuchBucket` name are explicit expectations:
     the defaults are Silo's (the ETag also what AWS documents for an object a copy creates), Ceph
     overrides both, and External keeps the defaults (owner decision, 2026-12-04), unverified
-    until gate 7 runs the external profile against real Spaces. A control run with the
-    expectations swapped fails exactly those three tests on each server. A successful and a
-    failing copy (wrong secret key) run in the log-redaction suites. The soak copies too (owner
+    until gate 7 runs the external profile against a real S3-compatible production service. A
+    control run with the expectations swapped fails exactly those three tests on each server. A
+    successful and a failing copy (wrong secret key) run in the log-redaction suites. The soak
+    copies too (owner
     decision, 2026-12-04): its `copy` operation (weight 8 of 102) copies a fixture (1 KiB, 4 MiB
     or 24 MiB) from the soak's bucket into a second bucket, keeping the fixture's metadata or, one
     copy in three, replacing it; it checks the result's ETag and `Last-Modified`, the replaced
@@ -2246,10 +2250,9 @@ part uploads. Design decisions (owner, 2026-11-22):
     - The exception: `bytes=-1` on an empty object. Silo sends `206` with
       `Content-Range: bytes 0--1/0` and `Content-Length: 0`, which the client rejects with an
       `S3ClientException` whose outcome is known. Ceph RGW sends `416` `InvalidRange`. The External
-      suite keeps Silo's expectation, unverified until gate 7. That Spaces runs on Ceph RGW, and so
-      may answer `416` as Ceph RGW does, is unverified until gate 7 too; if it does,
-      `S3ClientObjectExternalTest` overrides `answersASuffixOfAnEmptyObjectWith416()` as the Ceph
-      suites do.
+      suite keeps Silo's expectation, unverified until gate 7; if gate 7's service answers `416`,
+      as Ceph RGW does, `S3ClientObjectExternalTest` overrides
+      `answersASuffixOfAnEmptyObjectWith416()` as the Ceph suites do.
     - Sent as given, `Bytes=2-4` still gets the whole object from Silo and the range from Ceph
       RGW; through the client, which sends `bytes=2-4`, both answer with the range.
     - The Ceph suites pass locally: 306 tests on JDK 21. In a scratch copy, six mutations each
@@ -2678,9 +2681,9 @@ again, keep the full log.
   shows without the sort); a signed per-part `Content-MD5` with other bytes is `400 BadDigest`.
 
 ### Ceph RGW test backend (owner decision, 2026-11-22)
-- **Why:** DigitalOcean Spaces is built on Ceph RGW, and S3-compatible servers differ in ways that
-  matter to this library (multipart listing prefixes and paging, abort replies, how a missing
-  signed header is reported).
+- **Why:** DigitalOcean Spaces is reported to be built on Ceph RGW (unverified), and S3-compatible
+  servers differ in ways that matter to this library (multipart listing prefixes and paging, abort
+  replies, how a missing signed header is reported).
 - **Image:** the official `quay.io/ceph/ceph`, pinned to `v20.2.5`; the all-in-one images
   (`ceph/demo`, `ceph/daemon`, `s3gw`) are no longer maintained. A test-only bootstrap script
   (a test resource, the container's entrypoint) starts a single-node RADOS cluster (one monitor,
@@ -2718,12 +2721,13 @@ expect by default. Each difference is an explicit expectation in the backend's s
 | Keys with `.`/`..` segments; a leading `/` | Stored as is; distinct keys | Rejected; `/` stripped | Stored as is; distinct keys |
 | `BadDigest`, `InvalidPart`, `EntityTooSmall`, `InvalidPartOrder`, GET overrides | As documented | Same | Same |
 
-Ceph RGW behaves like AWS almost everywhere Silo differs. Spaces runs its own Ceph version and
-configuration, so gate 7 (the external profile against real Spaces) still decides, in particular
-for the `LocationConstraint` against the region slug and ListObjectsV2 pagination.
+Ceph RGW behaves like AWS almost everywhere Silo differs. A production service may run other
+software, or another version or configuration, so gate 7 (the external profile against a real
+S3-compatible production service) still decides, in particular for the `LocationConstraint`
+against its region names and ListObjectsV2 pagination.
 
 ### DigitalOcean Spaces notes (from the Spaces documentation, recorded 2026-11-22)
-Library-relevant points; to be confirmed at gate 7 where testable.
+Library-relevant points, each passed on in the manual.
 - **CDN body limit:** the Spaces CDN endpoint accepts request bodies of at most 8100 KiB, so
   presigned uploads and multipart parts go to the origin endpoint
   (`<region>.digitaloceanspaces.com`). The manual says so for `publicEndpoint` and part sizes.
@@ -2778,6 +2782,10 @@ the concrete steps.
        and its sources, the POM), its signature and checksums, and the POM's URLs (`url`, `scm`,
        licenses); then publish it. A published version can't be changed or removed (§7 of the
        rules, step 6).
+     - After publishing, confirm that Central's `maven-metadata.xml`
+       (`https://repo1.maven.org/maven2/io/github/emadalblueshi/vertx-s3-client/maven-metadata.xml`)
+       lists the version: only then does the release count as done (owner decision,
+       2026-12-13). `1.0.0-RC.2` validated on 2026-12-11 but was published only on 2026-12-13.
   6. Create a GitHub release from the tag, marked as a pre-release for a release candidate. The
      GitHub releases are the release notes; there is no CHANGELOG (owner decision, 2026-12-03).
   7. Set the pom back to `1.0.0-SNAPSHOT` on a branch; the README keeps the released version.
@@ -2814,7 +2822,7 @@ the concrete steps.
   to 7 above: the release commit, its 8-hour soak (gate 5), the `Ceph RGW` and `Release dry run`
   workflows on `master`, the tag `v1.0.0-RC.2`, publishing.
 
-  `1.0.0-RC.2` was released on 2026-12-11:
+  `1.0.0-RC.2` was tagged on 2026-12-11 and published on 2026-12-13:
   - The 8-hour soak ran on the commit "Release 1.0.0-RC.2" and passed on 2026-12-05 (see "Gate 5 —
     soak"). `rc2-copy-object` was fast-forwarded into `master` on 2026-12-11.
   - Before the tag, all three workflows passed on `master` at that commit:
@@ -2826,8 +2834,12 @@ the concrete steps.
   - The tag `v1.0.0-RC.2` is on the commit "Release 1.0.0-RC.2". CI #193, on the tag, passed: the
     tests, the tag check against the pom's version, and the release job, which signed, uploaded to
     the Central Portal and waited for validation. That wait is where
-    `central-publishing-maven-plugin` 0.7.0 failed in `1.0.0-RC.1`; 0.12.0 passed it. The owner
-    published the deployment in the Central Portal; the GitHub release is a pre-release.
+    `central-publishing-maven-plugin` 0.7.0 failed in `1.0.0-RC.1`; 0.12.0 passed it. The GitHub
+    release, a pre-release, was published the same day.
+  - The validated deployment was published to Maven Central only on 2026-12-13: until then,
+    Central's `maven-metadata.xml` listed only `1.0.0-RC.1`, and the version's folder answered
+    404, as the privacy scan of gate 6b found that day. Step 5 now ends with that check (owner
+    decision, 2026-12-13).
   - Step 7 sets the pom back to `1.0.0-SNAPSHOT` in the commit that records this release; the
     README keeps `1.0.0-RC.2`.
 - [ ] Release `1.0.0-RC.3` after the Vert.x 5.2.4 bump, the range metadata and
@@ -2850,10 +2862,18 @@ the concrete steps.
   green on `master`. Its first run (#1) passed on 2026-12-03, on the commits after `1.0.0-RC.1`;
   `Ceph RGW` #3 (run 48823191923) passed on the release commit on 2026-12-11, before
   `v1.0.0-RC.2` was tagged (step 4).
+- [x] Gate 6b for `1.0.0-RC.3` (owner decisions, 2026-12-13): the report-only scan of §5 of the
+  rules ran on 2026-12-13, over everything that section lists. Its findings in history are
+  accepted as history:
+  - No history rewrite: it would move the two published release tags, and the old commits would
+    stay reachable by SHA, through the pull request refs and in the fork.
+  - CI run 44867634449 was deleted.
+  - The commits that GitHub serves by SHA but no branch or tag reaches are left to a request to
+    GitHub Support, which alone can remove them.
 - [ ] Gate 7 (required for `1.0.0`, not for the release candidates): run the external profile
-  against real Spaces, in both addressing styles:
+  against a real S3-compatible production service, in both addressing styles:
   ```
-  export S3_ENDPOINT=https://<region>.digitaloceanspaces.com
+  export S3_ENDPOINT=https://<host>
   export S3_REGION=<region>
   export S3_ACCESS_KEY=<key>
   read -rs S3_SECRET_KEY && export S3_SECRET_KEY
@@ -2861,7 +2881,7 @@ the concrete steps.
   S3_PATH_STYLE=false mvn test -Dtest='S3Client*ExternalTest' -Dsurefire.failIfNoSpecifiedTests=false
   unset S3_ENDPOINT S3_REGION S3_ACCESS_KEY S3_SECRET_KEY
   ```
-  Unverified until then: LocationConstraint, UNSIGNED-PAYLOAD on Spaces, virtual-hosted addressing, dot-segment and leading-slash key behavior, the presign options (how a missing signed header is reported, `BadDigest`, GET response overrides), multipart uploads (ListMultipartUploads prefix matching and paging, a second abort, ListParts after an abort, `EntityTooSmall`/`InvalidPart`/`BadDigest`), the `LocationConstraint` against the region slug (e.g. `nyc3`), ListObjectsV2 pagination (a known issue in the Spaces documentation; see "DigitalOcean Spaces notes"), and `503 SlowDown` under load.
+  Unverified until then: the `LocationConstraint` against the service's region names, UNSIGNED-PAYLOAD on that service, virtual-hosted addressing, dot-segment and leading-slash key behavior, the presign options (how a missing signed header is reported, `BadDigest`, GET response overrides), multipart uploads (ListMultipartUploads prefix matching and paging, a second abort, ListParts after an abort, `EntityTooSmall`/`InvalidPart`/`BadDigest`), ListObjectsV2 pagination, and `503 SlowDown` under load.
 
 ## Decision questions for you (answer before Phase 1)
 1. **Coordinates/package:** keep groupId `io.github.emadalblueshi`, root package `io.github.emadalblueshi.vertx.s3`, module `io.github.emadalblueshi.vertx.s3`? (alt: `io.github.emadalblueshi.s3`)
