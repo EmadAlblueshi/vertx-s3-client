@@ -45,7 +45,7 @@ Maven:
 <dependency>
   <groupId>io.github.emadalblueshi</groupId>
   <artifactId>vertx-s3-client</artifactId>
-  <version>1.0.0-RC.2</version>
+  <version>1.0.0-RC.3</version>
 </dependency>
 ----
 
@@ -53,10 +53,10 @@ Gradle:
 
 [source,groovy]
 ----
-implementation 'io.github.emadalblueshi:vertx-s3-client:1.0.0-RC.2'
+implementation 'io.github.emadalblueshi:vertx-s3-client:1.0.0-RC.3'
 ----
 
-`1.0.0-RC.2` is the second release candidate for `1.0.0`.
+`1.0.0-RC.3` is the third release candidate for `1.0.0`.
 
 == What changed in 1.0.0-RC.3
 
@@ -68,13 +68,23 @@ status and headers, before any of the body is read; `headObject` sets `acceptRan
 is checked against the range requested, and one that doesn't match fails the read with an
 `S3ClientException`. The manual shows how to relay a `Range` request to an HTTP response, and which
 reads keep their connection.
+* *The range unit is case-insensitive:* `getObjectStream` accepts `Bytes=0-9` and sends it as
+`bytes=0-9`; it used to reject it as an invalid range.
+* *Stricter `206` checks:* a `206` to a read without a range (`getObject`, or `getObjectStream`
+without one) fails the read with an `S3ClientException`, and so does a `206` without a
+`Content-Length`. The client used to take both as a successful read.
 * *`S3ClientException.isOutcomeUnknown()`* tells a failure whose outcome is unknown from one that
 stored nothing: it is `true` only when a request that could change what is stored was sent and its
 result wasn't read. Before repeating such a request, read the state back, as the manual's "Errors"
 section shows. `S3ClientException.outcomeUnknown` and `outcomeKnown` create an exception of either
 kind; the constructor leaves the outcome unknown.
-* *Vert.x 5.2.5* (Netty 4.2.22.Final) instead of 5.2.3. If your build sets the Vert.x version, for
-example by importing the Vert.x BOM, set it to 5.2.5: the next three fixes come with it.
+* *Vert.x 5.2.5* (Netty 4.2.22.Final) instead of 5.2.3, with the fix of the Vert.x advisory
+https://github.com/eclipse-vertx/vert.x/security/advisories/GHSA-qrvc-vq54-xxg3[GHSA-qrvc-vq54-xxg3]
+(medium severity, in `vertx-core` 5.0.0 to 5.2.4): on a pooled HTTP/1.1 keep-alive connection, a
+server or proxy that sends a `1xx` response other than `100`, `101` and `103` before the final one
+makes Vert.x deliver the responses on that connection to the wrong requests. If your build sets the
+Vert.x version, for example by importing the Vert.x BOM, set it to 5.2.5: the advisory's fix and the
+next three fixes come with it.
 * *Fixed: a paused object stream's read-ahead leaked.* With `1.0.0-RC.1` and `1.0.0-RC.2`, on
 Vert.x 5.2.3, when an idle timeout, the server or the network closed the connection of a paused
 `S3ObjectStream`, the pooled buffers Vert.x had already read for it were never released. The cause
@@ -121,6 +131,18 @@ requests until then.
 file and the abort fails too, the abort's failure is now attached as suppressed to the
 `S3ClientException` the upload fails with, as for `putObject` from a stream; it used to be attached
 to the exception's cause.
+* *Fixed: `putObject(ReadStream)` left its handlers on your stream.* It now clears the handlers it
+set on the stream once the upload ends or fails, so a stream resumed afterwards no longer feeds the
+upload.
+* *Fixed: `putObject(ReadStream)` could end with an empty part.* A stream that emitted an empty
+buffer right after a whole 8 MiB part, then ended, was uploaded with an empty last part: a stream of
+exactly 8 MiB became a multipart upload instead of one PutObject. Empty buffers are now ignored.
+* *Fixed: the HTTP response example ended the response when the stream failed.* The example under
+"Streaming an object to an HTTP response", here and in the manual, used `response.send(stream)`,
+which ends the response as if the body were complete: with a `Content-Length`, the HTTP client
+waited for bytes that never came, on a connection kept open; without one, it took the truncated body
+for the whole object. The examples now pipe the stream with `endOnFailure(false)` and cancel the
+response if the stream fails. If you copied the earlier example, change it the same way.
 * *Memory headroom:* "Running in Kubernetes" now asks for at least 768 MiB between the heap's
 maximum and the container's limit, where it asked for 512 MiB, from the peak measured in
 `1.0.0-RC.2`'s soak test.

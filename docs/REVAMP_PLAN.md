@@ -522,10 +522,14 @@ published before these gates pass, and the first published version is `1.0.0-RC.
   stream's failure to the next exception handler"; the release commit adds only the version. The
   8-hour soak ran on the release commit, which was tagged once the soak and the workflows had
   passed (see "Phase 6 — release checklist").
-- `1.0.0-RC.3` follows with the Vert.x 5.2.5 bump, the range metadata and
-  `S3ClientException.isOutcomeUnknown()`, with its own soak (owner decisions, 2026-12-04,
-  2026-12-11 and 2026-12-17, the last for 5.2.5 in place of 5.2.4; see "Release sequence after
-  1.0.0-RC.1").
+- `1.0.0-RC.3` brings the Vert.x 5.2.5 bump, the range metadata and
+  `S3ClientException.isOutcomeUnknown()` (owner decisions, 2026-12-04, 2026-12-11 and 2026-12-17,
+  the last for 5.2.5 in place of 5.2.4; see "Release sequence after 1.0.0-RC.1"). Its code and its
+  manual are those of the commit "Bump Vert.x to 5.2.5 and record the behavior it changes"; the
+  release commit, "Release 1.0.0-RC.3", adds only the version, five items and the Vert.x advisory
+  to the README's "What changed in 1.0.0-RC.3" (owner decisions, 2026-12-14 and 2026-12-18) and
+  this plan's records of it. The 8-hour soak runs on the release commit, which is tagged once the
+  soak and the workflows have passed (see "Phase 6 — release checklist").
 - Maven orders the versions as intended: `1.0.0-RC.1` < `1.0.0-RC.2` < `1.0.0-RC.10` <
   `1.0.0-SNAPSHOT` < `1.0.0` (checked with Maven 3.10.2's `ComparableVersion`).
 
@@ -3245,12 +3249,29 @@ the concrete steps.
   - When `1.0.0-RC.3` is ready to tag, the owner gets a short release note: the tag, the Maven
     coordinates, the Vert.x and Java versions, the changes since `1.0.0-RC.2`, and the known
     issues. With Vert.x 5.2.5 (owner decision, 2026-12-17), it lists Vert.x #6614 as fixed, and
-    the advisory GHSA-qrvc-vq54-xxg3, whose fix users get with 5.2.5.
+    the advisory GHSA-qrvc-vq54-xxg3, whose fix users get with 5.2.5. For `1.0.0-RC.3` it names
+    Netty's version too, lists only the changes users see, the same ones as the README's "What
+    changed in 1.0.0-RC.3" (owner decision, 2026-12-18), and gives all four known issues: a
+    waiting request handed a closing connection fails unsent, a reset with queued bytes on a
+    client left open keeps its connection until the idle timeout, a full, bounded event-loop task
+    queue loses completions from other threads, and listeners can't run on a closed `Vertx`
+    (owner decisions, 2026-12-14 and 2026-12-17). It names no application using the library and
+    no business.
   - Owner decisions, 2026-12-13 (see "The rules for idiomatic Vert.x Java libraries" under
     "Release sequence after 1.0.0-RC.1"): this plan's R1–R4 sections come before the release
     commit, and the 8-hour soak runs on that exact commit. The release also needs a report-only
     privacy scan and one independent review pass of the changes since `1.0.0-RC.2`; its backend
     suites are Silo and Ceph RGW.
+  - The release commit, "Release 1.0.0-RC.3" (step 2): first made on Vert.x 5.2.4 on 2026-12-14,
+    set aside for the bump to 5.2.5 (see "Vert.x 5.2.5 for `1.0.0-RC.3`"), and made again on
+    2026-12-18. The pom's version, the README's dependency snippets and the sentence after them
+    become `1.0.0-RC.3`, the README's "What changed in 1.0.0-RC.3" gets the release note's five
+    added items (the range unit, the stricter `206` checks, the `putObject(ReadStream)` handlers,
+    an empty part from `putObject(ReadStream)` and the HTTP response example) and, in its Vert.x
+    item, the advisory GHSA-qrvc-vq54-xxg3, so that the two list the same changes (owner
+    decisions, 2026-12-14 and 2026-12-18), and this plan records the release; nothing under `src`
+    changes. Its 15-minute validation soak ran on that exact tree before the commit, and the
+    8-hour soak (gate 5) runs on the commit.
 - [ ] Publish the generated manual (e.g. GitHub Pages, from `mvn -DskipTests package site`) and
   link it from the README's "Documentation" section instead of the manual's source.
 - [x] Gate 6 for `1.0.0-RC.1`: the Ceph suites green locally (2026-11-26, and 2026-12-02 on its
