@@ -27,11 +27,13 @@ import io.vertx.core.streams.ReadStream;
  * afterwards fails at once instead of waiting: with that failure, or, after the end, with an
  * {@link S3ClientException} saying the stream has already ended.
  * <p>
- * <strong>Consume or cancel it.</strong> While its body is still arriving, the stream holds a
- * pooled HTTP connection: a stream you don't read to the end must be
- * {@linkplain #cancel() cancelled}, or it keeps its connection until an idle timeout or the
- * server closes it. Once the whole body has arrived, read or not, the connection is back in the
- * pool, and the stream holds only what arrived.
+ * <strong>Consume or cancel it.</strong> The stream holds a pooled HTTP connection until it has
+ * taken its end: the whole of its body, end included, read from the connection. A paused stream
+ * takes only part of its body ahead of your reads, so a paused stream that hasn't taken its end
+ * keeps its connection until it is read or {@linkplain #cancel() cancelled}, even once the server
+ * has sent the whole body, or until an idle timeout or the server closes it. A body small enough
+ * to be taken whole puts the connection back in the pool before it is read, and the stream then
+ * holds what arrived.
  * <p>
  * Closing the client, undeploying the verticle that created it or closing its {@code Vertx} fails
  * every stream that hasn't ended, failed or been cancelled, also one whose whole body has arrived,

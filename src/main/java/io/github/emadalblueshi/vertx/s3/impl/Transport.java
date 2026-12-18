@@ -55,9 +55,13 @@ import io.vertx.core.streams.ReadStream;
  *   ({@link Redaction}); everything else fails with {@link S3ClientException}, whose outcome is
  *   unknown when a request that could change stored state ({@link S3Request#unknownIfUnread}) was
  *   sent and its result wasn't read. A request counts as sent once its whole body has been handed
- *   to the transport: at {@code send}, its {@code end()}, for a buffered request; at its final
- *   write for a streamed one. A request reset before that can't be stored, as its
- *   {@code Content-Length} isn't met.</li>
+ *   to the transport: at its {@code end()} for a buffered request; at its final write for a
+ *   streamed one. A request reset before that can't take effect: the server never gets it whole
+ *   (one with a body is short of its {@code Content-Length}). Nor can one whose final write the
+ *   transport fails: it never got out whole, so it no longer counts as sent once that failure is
+ *   reported (Vert.x 5.2.5, for one, hands a request waiting for a connection one that is closing,
+ *   and fails its write at once). A failure reported only after the request's own leaves its
+ *   outcome unknown.</li>
  *   <li>The HTTP client is registered with a scope of its own ({@link ContextSupport#createOwned}),
  *   not with the creating verticle's context or the {@code Vertx} instance, so only
  *   {@link #close()} closes it: when undeploy or {@code Vertx.close()} closes the S3 client, its
@@ -201,6 +205,7 @@ final class Transport {
     private HttpClientRequest request;
     private Throwable cause;
     private boolean sent;
+    private boolean writeFailed;
 
     /** Resets the request (now, or as soon as it exists) with {@code cause}; the first cause wins. */
     synchronized void reset(Throwable resetCause) {
@@ -235,12 +240,20 @@ final class Transport {
     }
 
     /**
-     * Whether the request's whole body has been handed to the transport. Before that, a reset or
-     * a lost connection leaves the request short of its {@code Content-Length}, so it can't be
-     * stored.
+     * Records that the transport failed the write that completed the request's body: the server
+     * never got the whole request, so it can't be stored. A later {@link #markSent} doesn't undo it.
+     */
+    synchronized void writeFailed() {
+      writeFailed = true;
+    }
+
+    /**
+     * Whether the request's whole body has been handed to the transport, and the transport hasn't
+     * failed the write that completed it. Otherwise, after a reset, a lost connection or that failed
+     * write, the server never got the whole request, so it can't be stored.
      */
     synchronized boolean sent() {
-      return sent;
+      return sent && !writeFailed;
     }
   }
 
@@ -253,7 +266,10 @@ final class Transport {
     body.endHandler(v -> {
       if (sent[0] == length) {
         exchange.markSent(); // already, unless the body is empty
-        request.end();
+        Future<Void> ended = request.end();
+        if (length == 0) {
+          ended.onFailure(error -> exchange.writeFailed()); // the head, with Content-Length: 0
+        }
       } else {
         // A short body was never sent: known. A longer one met its Content-Length: unknown.
         exchange.reset(clientException(s3Request, exchange.sent(), "The file changed during the upload: " + length
@@ -265,7 +281,10 @@ final class Transport {
       if (sent[0] >= length) {
         exchange.markSent(); // the final write: marked before it, as it may reach the server
       }
-      request.write(chunk);
+      Future<Void> written = request.write(chunk);
+      if (sent[0] == length) {
+        written.onFailure(error -> exchange.writeFailed()); // the write that completes the body
+      }
       if (request.writeQueueFull()) {
         body.pause();
       }
@@ -313,7 +332,8 @@ final class Transport {
    * context: {@link #execute} and {@link #stream} call it there, and a payload hashed on a worker
    * thread resumes there, because the hash Future is bound to the caller's context.
    *
-   * @param sent set once the request's whole body is handed to the transport, at {@code send}
+   * @param sent set once the request's whole body is handed to the transport, at its {@code end()},
+   *     and cleared if the transport fails that write
    */
   private Future<HttpClientResponse> open(ContextSupport.Caller caller, S3Request request, AtomicBoolean sent) {
     return payloadHash(caller, request).compose(payloadHash -> send(caller, request, payloadHash, sent));
@@ -325,7 +345,9 @@ final class Transport {
     return openRequest(caller, request, payloadHash, body == null ? -1 : body.length())
       .compose(httpRequest -> {
         sent.set(true);
-        return body == null ? httpRequest.send() : httpRequest.send(body);
+        // A write the transport fails never got the whole request out, so the server can't act on it
+        (body == null ? httpRequest.end() : httpRequest.end(body)).onFailure(error -> sent.set(false));
+        return httpRequest.response();
       });
   }
 
@@ -508,7 +530,7 @@ final class Transport {
    * The {@link S3ClientException} for a failure that leaves the result of {@code request} unread:
    * its outcome is unknown if the request could change stored state
    * ({@link S3Request#unknownIfUnread}) and was {@code sent} (its whole body handed to the
-   * transport), known otherwise.
+   * transport, which hasn't failed to write it), known otherwise.
    */
   static S3ClientException clientException(S3Request request, boolean sent, String message, Throwable cause) {
     return request.unknownIfUnread && sent ? S3ClientException.outcomeUnknown(message, cause)

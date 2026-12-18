@@ -104,9 +104,10 @@ In this library:
    `listParts` and `listMultipartUploads` (page limits, markers that must advance).
 9. Waits on the network: bounded by `HttpClientOptions.setIdleTimeout`, which the README, the
    manual and the javadoc require in production.
-10. Exceptions, each a recorded known issue: Vert.x issue #6614 (a reset request can keep its
-    connection, and closing waits for it), a full, bounded event-loop task queue, and listeners
-    that can't run on a closed `Vertx` (see "Known issues").
+10. Exceptions, each a recorded known issue: a full, bounded event-loop task queue, and listeners
+    that can't run on a closed `Vertx` (see "Known issues"). Vert.x issue #6614 (a reset request
+    could keep its connection, and closing waited for it) was one until Vert.x 5.2.5 fixed it (see
+    "Fixed known issues").
 11. A client used after its `Vertx` is closed: each method returning a Future completes at once
     and throws nothing, an operation's Future failed with "The S3 client is closed" and
     `close()`'s succeeded (owner decision, 2026-12-13). So does every method of an object stream
@@ -115,10 +116,12 @@ In this library:
     2026-12-13). With a default `Vertx`, their listeners can't run (a known issue, see 10); the
     `S3Client` javadoc and the manual's "Closing" say so.
 12. `close()`, an undeploy or `Vertx.close()` while an object stream is open (paused or flowing),
-    its body still arriving or fully arrived: the stream fails once, before the close completes,
-    and a pipe it had paused completes with that failure (owner decision, 2026-12-13). Its client
-    tracks it until its terminal event: once its whole body has arrived, its connection is back in
-    the pool, and no connection failure can reach it any more.
+    its body still arriving, fully arrived, or fully arrived on a connection the server then
+    closed: the stream fails once, before the close completes, and a pipe it had paused completes
+    with that failure (owner decision, 2026-12-13). Its client tracks it until its terminal event:
+    once it has taken its end, its connection is back in the pool, and no connection failure can
+    reach it any more. A paused stream that hasn't taken its end keeps its connection until it is
+    read or cancelled (owner decision, 2026-12-17).
 13. An object stream that has ended, failed or been cancelled never makes a consumer wait:
     `collect`, `pipeTo`, a pipe's `to` and `blockingStream` started afterwards fail at once, with
     the terminal failure, or "The object stream has already ended" after the end; `pipeTo` and a
@@ -146,7 +149,12 @@ Enforced by:
    `StreamingUploadStubTest#closingTheClientResetsThePartInFlightAndAborts`,
    `#closingTheClientResetsTheFilePartsAndAborts`,
    `#closingTheClientDuringASentPutObjectLeavesTheOutcomeUnknown`,
-   `#aClientClosedWhileItsFileIsCheckedFailsBeforeSending`;
+   `#aClientClosedWhileItsFileIsCheckedFailsBeforeSending`,
+   `#closingTheClientReleasesTheConnectionOfAStalledUpload` (a reset request's connection, with
+   bytes still queued, closed by the close, with no idle timeout; on Vert.x 5.2.4, which had
+   #6614, it hangs, checked 2026-12-17);
+   `TransportStubTest#streamedRequestResetWithBytesQueuedIsClosedByClosingTheTransport` (the
+   same, on the transport alone);
    `S3ClientImplLifecycleTest#anOperationStartedInsideCloseFailsAsClosedOnAnEventLoop`,
    `#anOperationStartedInsideCloseFailsAsClosedOnAWorker`,
    `#anOperationStartedInsideCloseFailsAsClosedOnAVirtualThread` (a verticle's `close()` fails an
@@ -214,13 +222,9 @@ Enforced by:
    `#listUploadsFailsWhenTheMarkersAreMissingOrDoNotAdvance`.
 9. `TransportStubTest#anUnansweredRequestFailsAtTheIdleTimeoutWithItsOutcome` (a server that
    never answers: a GetObject, a PutObject and a CopyObject cut off by the idle timeout, the read
-   with a known outcome and each write the server read with an unknown one),
-   `#streamedRequestResetWithBytesQueuedIsClosedByTheIdleTimeout`;
-   `StreamingUploadStubTest#closingTheClientReleasesTheConnectionOfAStalledUpload` (a reset
-   request's connection, closed by the idle timeout).
-10. The reproducer of #6614, kept outside the repository; the stalled-server tests set a 1 s idle
-    timeout. The bounded queue: read in the sources, not reproduced (owner decision, 2026-12-13).
-    A closed `Vertx`: the tests of 11.
+   with a known outcome and each write the server read with an unknown one).
+10. The bounded queue: read in the sources, not reproduced (owner decision, 2026-12-13). A closed
+    `Vertx`: the tests of 11.
 11. `S3ClientImplLifecycleTest#aClientOfAClosedVertxCompletesEveryCallAtOnceOnANonVertxThread`,
     `#aClientOfAClosedVertxCompletesEveryCallAtOnceOnAnEventLoop`,
     `#aClientOfAClosedVertxCompletesEveryCallAtOnceOnAWorker`,
@@ -246,14 +250,20 @@ Enforced by:
     `#undeployFailsAnOpenObjectStreamOnceOnAVirtualThread`,
     `#closingVertxFailsAnOpenObjectStreamOnceAndClosesItsConnection`, each with the stream paused
     and flowing: one failure, an `S3ClientException` with a known outcome, and the stub sees the
-    connection close. `ObjectStreamShutdownStubTest` (24 tests): the three paths, with the body
-    still arriving or fully arrived, on all four caller kinds; a paused stream and one piped to a
-    destination full after its first write each fail once, with "The S3 client was closed during
+    connection close. `ObjectStreamShutdownStubTest` (36 tests): the three paths, with the body
+    still arriving, fully arrived, or fully arrived on a connection the server then closed, on all
+    four caller kinds; a paused stream and one piped to a destination full after its first write
+    each fail once, with "The S3 client was closed during
     the download", on the stream's context, before the path completes, the pipe's destination
     ended, and every connection the stub accepted closes. A body has arrived once a `headBucket`
-    gets the client's one pooled connection. Without the fix, the arrived cases fail (no failure,
+    gets the client's one pooled connection: the stream, paused or not, has then taken its end, as
+    a 16 KiB body does at once. Without the fix, the arrived cases fail (no failure,
     and the pipe never completes), and the arriving ones on the failure's message, as their
-    connection's close failed them (checked 2026-12-14).
+    connection's close failed them (checked 2026-12-14). A body that arrived on a connection the
+    server then closes has arrived once the client's metrics report the connection closed: Vert.x
+    has then handed the stream the messages it held for it (Vert.x issue #6660, fixed in 5.2.5).
+    On Vert.x 5.2.4, these 12 cases fail on the failure's message, as the close failed the stream
+    (checked 2026-12-17).
 13. `TransportStubTest#aConsumerStartedOnceTheStreamIsOverFailsAtOnce` (after the end, and after a
     cancellation already delivered); the ended and cancelled streams of the
     `S3ClientImplLifecycleTest` stream tests of 11. Without the fix, a `collect` started after the
@@ -277,14 +287,18 @@ In this library:
    every other failure is an `S3ClientException`, created only through
    `S3ClientException.outcomeUnknown` or `outcomeKnown`.
 2. `isOutcomeUnknown()` is `true` only when a request that could change stored state was sent
-   (its whole body handed to the transport: a buffered body at once, whatever part of it went
-   out; a streamed one at its final write) and its result wasn't read, including a `2xx` result
-   over the 4 MiB limit.
+   (its whole body handed to the transport: a buffered body at `end()`, a streamed one at its
+   final write, unless the transport reports that it failed that write; owner decision,
+   2026-12-17) and its result wasn't read, including a `2xx` result over the 4 MiB limit. It is
+   decided when the request fails, also for `putFile`'s single PutObject when the client's close
+   resets it (owner decision, 2026-12-18).
 3. It is `false` only with proof that nothing was stored: an argument check, a closed client, a
-   failure before sending or before a streamed body's final write (its `Content-Length` unmet), a
-   read, or an upload's part or CreateMultipartUpload once the upload is aborted (no completion
-   was sent). An abort that fails too is attached as suppressed to the exception the upload fails
-   with, for `putObject` from a stream and `putFile` alike (owner decision, 2026-12-13).
+   failure before sending or before a streamed body's final write, or an `end()` or final write
+   the transport failed (the server never got the whole request either way, one with a body short
+   of its `Content-Length`), a read, or an upload's part or
+   CreateMultipartUpload once the upload is aborted (no completion was sent). An abort that fails
+   too is attached as suppressed to the exception the upload fails with, for `putObject` from a
+   stream and `putFile` alike (owner decision, 2026-12-13).
 4. Told apart without parsing a message: the exception's type, `getStatusCode()`,
    `getErrorCode()` and `isOutcomeUnknown()`.
 5. The docs say how to resolve an unknown outcome: the manual's "Errors" and "Copying objects",
@@ -321,10 +335,7 @@ Enforced by:
    `#closingTheClientOnceASinglePutBodyIsWrittenLeavesTheOutcomeUnknown`,
    `#closingTheClientDuringAnEmptyFilesSentPutLeavesTheOutcomeUnknown`,
    `#aFileFailingOnceItsSinglePutBodyIsWrittenLeavesTheOutcomeUnknown`; the `CopyObjectStubTest`
-   close, undeploy and lost-connection tests;
-   `TransportStubTest#aBufferedWriteCutOffMidBodyLeavesTheOutcomeUnknown` (the stub closes the
-   connection at the first chunk of an 8 MiB body; it passes before and after the wording fix of
-   2026-12-14, which brought the docs in line with it).
+   close, undeploy and lost-connection tests.
 3. `TransportStubTest#aFailureBeforeSendingLeavesTheOutcomeKnown`,
    `#streamedBodyEndingBeforeItsFirstByteLeavesTheOutcomeKnown`,
    `#aStreamedRequestLostBeforeItsWholeBodyIsWrittenLeavesTheOutcomeKnown`;
@@ -334,7 +345,32 @@ Enforced by:
    `#aFileFailingWhileAPartIsSentLeavesTheOutcomeKnownAndAborts`,
    `#aPartLostAfterSendingLeavesTheOutcomeKnownAndAborts`,
    `#anUploadsCreateLostOrUnreadableLeavesTheOutcomeKnown`; the soak (every expected
-   `S3ClientException` reports `false`). A failed abort:
+   `S3ClientException` reports `false`). A failed write (owner decisions, 2026-12-17 and
+   2026-12-18):
+   `TransportStubTest#aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnAnEventLoop`,
+   `#aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnAWorker`,
+   `#aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnAVirtualThread` and
+   `#aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnANonVertxThread` (each of
+   the 18 kinds of operation, made by each caller kind, waits for the pool's one connection,
+   which a paused stream read from the test's thread holds until the stub closes it, and fails
+   unsent with "S3 request failed: Connection was closed"; the stub gets no second request; the
+   client's `Vertx` has one event loop, so the order holds whatever the timing) and
+   `#aBufferedWriteCutOffMidBodyLeavesTheOutcomeKnown` (the client closed while an 8 MiB body is
+   stuck on a stalled server: the write fails before the request). The latter replaces
+   `#aBufferedWriteCutOffMidBodyLeavesTheOutcomeUnknown`, whose stub closed the connection at the
+   first chunk, where the order of the write's failure and the request's depends on timing.
+   Without the fix, 9 of the 10 writes of the first, and the second, report the outcome unknown
+   (`putFile`'s single PUT, never written, doesn't); on Vert.x 5.2.4, the first fails for all 18,
+   as each request gets a new connection (checked 2026-12-17, when it was one test, made from the
+   test's thread; split by caller kind on 2026-12-18). `putFile`'s single PutObject reset by the
+   client's close (owner decision, 2026-12-18):
+   `StreamingUploadStubTest#closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnownOnAnEventLoop`,
+   `#closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnownOnAWorker`,
+   `#closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnownOnAVirtualThread` and
+   `#closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnownOnANonVertxThread` (an 8 MiB
+   file, its whole body queued in the client on a stalled server when the close resets the PUT,
+   whose write fails before the PUT); with the outcome decided when the close starts, as before,
+   all four report it unknown (checked 2026-12-18). A failed abort:
    `StreamingUploadStubTest#partFailureAbortsAndAFailedAbortIsAttached`,
    `#aFileUploadsFailedAbortIsAttachedToTheExceptionItFailsWith` (the file deleted while parts 1
    and 2 are held, so part 3's open fails, and the abort gets a `500`); without the fix, the
@@ -398,9 +434,12 @@ In this library:
    leave an upload that `listMultipartUploads` finds.
 10. The client's registration with its owner and its `HttpClient`'s own scope: removed and closed
     on `close()`, and after a failed creation.
-11. Exceptions, each a recorded known issue: Vert.x issue #6614 (a reset request's connection stays
-    open until an idle timeout) and a full, bounded event-loop task queue (what the client created
-    is never closed).
+11. Exceptions, each a recorded known issue: a full, bounded event-loop task queue (what the client
+    created is never closed), and a reset with queued bytes on a client left open, whose connection
+    stays open until its bytes are written, an idle timeout or the server closes it (owner
+    decision, 2026-12-17; see "Known issues"). Vert.x issue #6614 (a reset request's connection
+    stayed open until an idle timeout, even once the client was closed) was one until Vert.x 5.2.5
+    fixed it (see "Fixed known issues").
 
 Enforced by:
 1. `TransportStubTest#cancelReleasesThePooledConnection`,
@@ -429,9 +468,9 @@ Enforced by:
    `NettyLeakCheckTest#aBufferLeakedOnPurposeIsReported`); the soak's leak reports;
    `StreamingUploadMemoryTest` (2 tests).
 6. Nothing: recorded as bounded and harmless, not a gap, since no public API observes the timer
-   (owner decision, 2026-12-13). In Vert.x 5.2.4, `Vertx.timer` schedules a Netty task on the
-   event loop of the current context (`ContextInternal.timer`), and `Timer.cancel()` cancels it,
-   which removes it from the event loop's queue (Netty 4.2.22). Vert.x's metrics SPI
+   (owner decision, 2026-12-13). In Vert.x 5.2.4 and 5.2.5, `Vertx.timer` schedules a Netty task
+   on the event loop of the current context (`ContextInternal.timer`), and `Timer.cancel()`
+   cancels it, which removes it from the event loop's queue (Netty 4.2.22). Vert.x's metrics SPI
    (`VertxMetrics`) has no timer hook, and Netty's `SingleThreadEventExecutor.pendingTasks()`
    doesn't count scheduled tasks. Bounded: `S3ClientImpl.failAll` cancels it once every abort,
    and every object stream's failure, has finished; otherwise it fires once, after
@@ -447,8 +486,8 @@ Enforced by:
 8. `StreamingUploadStubTest#anUploadClearsTheHandlersItSetOnItsSourceOnceItSucceeds` (set while
    the upload runs, cleared once it ends), `#aFailedUploadClearsTheHandlersItSetOnItsSource`;
    without the fix, both fail (checked 2026-12-13). The control
-   `#vertxPipeClearsItsSourceHandlersOnceItEnds` checks the same of Vert.x's pipe, whose 5.2.4
-   `PipeImpl` clears its source's handlers once it ends.
+   `#vertxPipeClearsItsSourceHandlersOnceItEnds` checks the same of Vert.x's pipe, whose
+   `PipeImpl` (5.2.4 and 5.2.5) clears its source's handlers once it ends.
 9. `StreamingUploadStubTest` (every `…Aborts…` test, the undeploy and `Vertx.close()` tests,
    `#partFailureAbortsAndAFailedAbortIsAttached`,
    `#anUnansweredAbortHoldsTheCloseForTheGraceAtMost`,
@@ -463,7 +502,10 @@ Enforced by:
     `ContextSupportTest#onlyTheOwnerClosesAResourceThatRegistersWithTheCurrentContext`,
     `#createOwnedThrowsWhatCreateThrowsAndClosesTheScope`; the five undeploy and
     `Vertx.close()` tests of `StreamingUploadStubTest` (the transport, with its scope, is closed).
-11. As R1, case 10.
+11. The bounded queue: as R1, case 10. A reset with queued bytes: the #6614 reproducer's cases 10
+    and 11, kept outside the repository; that closing the client closes such a connection,
+    `TransportStubTest#streamedRequestResetWithBytesQueuedIsClosedByClosingTheTransport` and
+    `StreamingUploadStubTest#closingTheClientReleasesTheConnectionOfAStalledUpload`.
 
 ## 1.0.0 release gates (owner decision, 2026-11-21)
 **1.0.0 means correct under load and over time**, not just feature-complete. No version is
@@ -480,9 +522,10 @@ published before these gates pass, and the first published version is `1.0.0-RC.
   stream's failure to the next exception handler"; the release commit adds only the version. The
   8-hour soak ran on the release commit, which was tagged once the soak and the workflows had
   passed (see "Phase 6 — release checklist").
-- `1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
-  `S3ClientException.isOutcomeUnknown()`, with its own soak (owner decisions, 2026-12-04 and
-  2026-12-11; see "Release sequence after 1.0.0-RC.1").
+- `1.0.0-RC.3` follows with the Vert.x 5.2.5 bump, the range metadata and
+  `S3ClientException.isOutcomeUnknown()`, with its own soak (owner decisions, 2026-12-04,
+  2026-12-11 and 2026-12-17, the last for 5.2.5 in place of 5.2.4; see "Release sequence after
+  1.0.0-RC.1").
 - Maven orders the versions as intended: `1.0.0-RC.1` < `1.0.0-RC.2` < `1.0.0-RC.10` <
   `1.0.0-SNAPSHOT` < `1.0.0` (checked with Maven 3.10.2's `ComparableVersion`).
 
@@ -517,8 +560,8 @@ published before these gates pass, and the first published version is `1.0.0-RC.
    It asserts flat memory and no leaked connections. It runs on demand, never in regular CI.
    Each release candidate's code gets its own 8-hour run (owner decision, 2026-12-02):
    `1.0.0-RC.1`'s on Vert.x 5.2.3 with the streamed-upload part-buffer fix, `1.0.0-RC.2`'s with
-   CopyObject, still on 5.2.3, and `1.0.0-RC.3`'s after the Vert.x 5.2.4 bump (owner decision,
-   2026-12-04).
+   CopyObject, still on 5.2.3, and `1.0.0-RC.3`'s after the Vert.x 5.2.5 bump (owner decisions,
+   2026-12-04 and 2026-12-17).
 6. **Ceph RGW suites pass:** the shared suites against the opt-in Ceph RGW backend (the
    `Ceph RGW` workflow, or
    `S3_TEST_CEPH=true mvn test -Dtest='S3Client*CephTest,S3Client*CephTlsTest' -Dsurefire.failIfNoSpecifiedTests=false`)
@@ -579,9 +622,9 @@ first, verified with `mvn verify`, committed by the owner, decisions recorded he
    release checklist": released on 2026-12-03.
 
 `1.0.0-RC.2`, CopyObject on Vert.x 5.2.3, was tagged on 2026-12-11 and published on 2026-12-13.
-`1.0.0-RC.3` follows with the Vert.x 5.2.4 bump, the range metadata and
-`S3ClientException.isOutcomeUnknown()`, with its own soak (owner decisions, 2026-12-04 and
-2026-12-11). `1.0.0` then waits for gates 7 and 8.
+`1.0.0-RC.3` follows with the Vert.x 5.2.5 bump, the range metadata and
+`S3ClientException.isOutcomeUnknown()`, with its own soak (owner decisions, 2026-12-04,
+2026-12-11 and 2026-12-17). `1.0.0` then waits for gates 7 and 8.
 
 **After 1.0.0-RC.3:**
 - Adopting v3 of the rules, in the order recorded under "The rules for idiomatic Vert.x Java
@@ -589,6 +632,18 @@ first, verified with `mvn verify`, committed by the owner, decisions recorded he
   of v3 from the master copy of the rules, a report of every disagreement with it for the owner to
   decide, the `VertxSupport` refactor as a step of its own, and the soak before the next release.
   Nothing of v3 goes into `1.0.0-RC.3`.
+- `Transport.pipe()`'s `length == 0` branch, which records the failed `end()` of an empty streamed
+  body as a failed write (owner decisions, 2026-12-18: no change in `1.0.0-RC.3`). A review took it
+  for unreachable, but `putObject(ReadStream)` reached it: an empty buffer right after a whole part
+  shipped that part as not the last, and a stream that then ended had an empty last part (checked
+  with a stub, and against Silo over HTTP and HTTPS, which accepted it). Since `1.0.0-RC.3` ignores
+  empty buffers (see "Phase 4 — streaming uploads"), the branch is unreachable: no caller streams
+  an empty body. `StreamingUpload` ships full parts and a last part of at least one byte, and
+  sends an empty stream as a buffered PutObject; `FileUpload` sends an empty file as a buffered
+  PutObject, and every range it streams has at least one byte. A probe that recorded and failed
+  every empty streamed body caught both new tests of that fix on the code before it, and nothing in
+  the whole suite on JDK 21 with it (checked 2026-12-18, outside the repository). To decide: whether
+  the branch goes.
 
 **After 1.0.0:**
 - An API compatibility check (japicmp or revapi) in CI.
@@ -1357,8 +1412,13 @@ part uploads. Design decisions (owner, 2026-11-22):
   that ends within the first part is one PutObject; otherwise a multipart upload through the
   step 3.6 operations plus an internal `uploadPart`. Fixed 8 MiB parts for streams, one uploading
   while the next fills (at most about 16 MiB buffered per upload); a full part is shipped only
-  when the next byte arrives, so no empty last part. Streams over 10,000 parts (78 GiB) fail with
-  an `S3ClientException`. Over plain HTTP, parts are hashed incrementally as they arrive.
+  when the next byte arrives, so no empty last part. An empty buffer brings no byte and is ignored
+  (owner decision, 2026-12-18): with `1.0.0-RC.1` and `1.0.0-RC.2`, one right after a whole part
+  shipped that part, and a stream that then ended had an empty last part. Enforced by
+  `StreamingUploadStubTest#anEightMebibyteStreamFollowedByAnEmptyBufferIsOnePutObject` and
+  `#emptyBuffersBetweenChunksChangeNothing`; without the fix, the first is a multipart upload and
+  the second has an empty third part (checked 2026-12-18). Streams over 10,000 parts (78 GiB) fail
+  with an `S3ClientException`. Over plain HTTP, parts are hashed incrementally as they arrive.
 - **Files (`impl.FileUpload`, owner decision 2026-11-22, replacing a first draft that buffered
   two parts, up to about 1 GiB for the largest files):** a file's part is a byte range of known
   length, so it is streamed from its own `AsyncFile` handle into the request with an exact
@@ -1811,10 +1871,10 @@ part uploads. Design decisions (owner, 2026-11-22):
 
 ### Release sequence after 1.0.0-RC.1 (owner decisions, 2026-12-04)
 - **Sequence:** `1.0.0-RC.2` adds CopyObject, on Vert.x 5.2.3. `1.0.0-RC.3` follows with the
-  Vert.x 5.2.4 bump, the range metadata and `S3ClientException.isOutcomeUnknown()` (named
-  `isRequestSent()` until 2026-12-11, see below). Conditional reads go to `1.1.0`. Each release
-  candidate changes the public API, and gets its own 8-hour soak (gate 5) and the steps of
-  "Phase 6 — release checklist".
+  Vert.x 5.2.4 bump (5.2.5 since the owner decision of 2026-12-17), the range metadata and
+  `S3ClientException.isOutcomeUnknown()` (named `isRequestSent()` until 2026-12-11, see below).
+  Conditional reads go to `1.1.0`. Each release candidate changes the public API, and gets its own
+  8-hour soak (gate 5) and the steps of "Phase 6 — release checklist".
 - **How it came about:** ranged, conditional object reads were first made an exception to the
   feature freeze for `1.0.0-RC.2` (important and urgent). CopyObject, another exception, then
   came first, and the reads were split: the range metadata into `1.0.0-RC.3`, the conditions
@@ -2122,6 +2182,21 @@ part uploads. Design decisions (owner, 2026-11-22):
       a buffered request, the final write for a streamed one), not at its first byte: a PUT reset
       before its body is complete can't be stored, as its `Content-Length` isn't met, so
       "unknown" there would be untrue (R2).
+      - Refined on 2026-12-17 (owner decision: a write that was never sent reported unknown is an
+        R2 bug): a request no longer counts as sent once the transport reports that it failed the
+        write that completed its body (`end()`, or a streamed body's final write), as the request
+        never got out whole (one with a body short of its `Content-Length`). Decided when the
+        request fails: a write failure reported only afterwards leaves the outcome unknown. Found
+        with Vert.x 5.2.5, which can hand a request waiting for a connection one that is closing
+        (see "Vert.x 5.2.5 for `1.0.0-RC.3`" and "Known issues").
+      - Refined on 2026-12-18 (owner decisions, after a review): `putFile`'s single PutObject was
+        decided when the client's close started, as unknown once its whole body had been handed
+        to the transport, so a PUT whose body was still queued in the client, on a server that
+        had stopped reading, reported unknown although the reset failed the write that completed
+        its body, and the server never got it whole. It is now decided when the PUT settles, by
+        the same rule as every request. A rare interleaving in Vert.x can still report a waiting
+        request handed a closing connection unknown (see "Known issues"): the safe answer, which
+        the manual no longer rules out.
     - DeleteObject, the public AbortMultipartUpload, CreateBucket and DeleteBucket are unknown when
       sent and unread, like PutObject, CopyObject and CompleteMultipartUpload. The abort of a
       failed `putObject(ReadStream)` or `putFile` is unknown too when it fails, attached as
@@ -2172,6 +2247,8 @@ part uploads. Design decisions (owner, 2026-11-22):
     copy with only `vertx.version` changed), the class's leak check reports one leaked buffer in
     every run, request body the paused server had read, passed by its HTTP decoder to Vert.x's
     handler.
+  - On Vert.x 5.2.5, which fixes #6614, the stalled-server tests set no idle timeout (2026-12-17,
+    step 13 below; see "Fixed known issues").
 - **`S3Client.create` on a closed `Vertx`, `1.0.0-RC.3`** (owner decision, 2026-12-05): it throws
   Vert.x's raw `RejectedExecutionException` ("event executor terminated"), as it already did in
   `1.0.0-RC.1` (checked in a scratch copy, before and after the `HttpClient`'s own scope). It
@@ -2468,12 +2545,73 @@ part uploads. Design decisions (owner, 2026-11-22):
     registration have the same source in 5.2.3 and 5.2.4, but for changes elsewhere in
     `VertxImpl` (timers, Netty's I/O ratio), `TaskQueue` (how a thread awaiting a Future resumes)
     and `HttpClientBuilderInternal` (the new `validateUri` option). The Ceph suites pass locally,
-    and Vert.x #6614 is still present (see "Known issues"). The build's local repository also
-    held 14 artifacts with pre-release versions, all brought in by Maven plugins, so outside the
-    rule. Two of them are loaded by `mvn verify` and the release build: `plexus-i18n`
+    and Vert.x #6614 is still present (see "Fixed known issues"). The build's local repository
+    also held 14 artifacts with pre-release versions, all brought in by Maven plugins, so outside
+    the rule. Two of them are loaded by `mvn verify` and the release build: `plexus-i18n`
     1.0-beta-10 and `org.eclipse.sisu.inject` 0.9.0.M2, both through `maven-javadoc-plugin`
     3.7.0, unchanged since `1.0.0-RC.1`. The plugins' versions are reviewed after `1.0.0` (see
     "After 1.0.0").
+  - Superseded on 2026-12-17 by Vert.x 5.2.5 (see the next entry).
+- **Vert.x 5.2.5 for `1.0.0-RC.3`** (owner decision, 2026-12-17, superseding 5.2.4):
+  - Exactly 5.2.5 GA, released on 2026-12-17, by the same rules as 5.2.4: from Maven Central
+    only, every `io.vertx` and Netty artifact a release version, no Vert.x or Netty override. The
+    release commit made on 5.2.4 was set aside, unsoaked and untagged, and is made again after
+    the bump.
+  - What 5.2.5 fixes for this library: Vert.x issue #6614 (PR #6671, "VertxConnection: a shutdown
+    event closes a connection that is already shutting down"; see "Fixed known issues"); Vert.x
+    issue #6660, "A paused HTTP/1.x client response is truncated when the server closes the
+    connection" (PR #6663, "A paused connection drops the messages it holds when the channel
+    closes"); and the advisory GHSA-qrvc-vq54-xxg3, "HTTP client pairs responses with the wrong
+    requests after an unhandled 1xx interim response" (`vertx-core` 5.0.0 to 5.2.4, fixed in
+    5.2.5). PR #6647 renames the pool's connection selector and keeps its choice for HTTP/1.x: the
+    last available connection that has received a response, else the first available one. No test
+    depends on which idle connection the pool picks (checked 2026-12-17).
+  - Bumped on 2026-12-17 (step 13 below): `vertx.version` 5.2.5, through the `vertx-dependencies`
+    BOM as before, with no Vert.x or Netty override. Every `io.vertx` jar is 5.2.5 but
+    `vertx-docgen-api` and `vertx-docgen-processor` (0.9.9, as before), and Netty is unchanged:
+    4.2.22.Final, with `netty-tcnative-classes` 2.0.86.Final. Everything resolved from Maven
+    Central. `vertx-core` 5.2.5 declares the same dependencies as 5.2.4: what users get through it
+    is listed in the README's "Requirements" and in AGENTS.md ("Tech stack").
+  - The internal APIs `ContextSupport` uses are unchanged: every type AGENTS.md lists, the
+    classes that implement them (`ContextBase`, `EventLoopExecutor`, `CloseFuture`), the
+    `HttpClient`'s registration (`HttpClientImpl`, `HttpClientBase`, `CleanableHttpClient`,
+    `HttpClientBuilderInternal`), the Future classes and `TimerImpl` have the same source in 5.2.4
+    and 5.2.5. `VertxImpl` changes only in how a timer set with `setTimer` is cancelled
+    (`scheduleTimeout`, `tryCancel`), which the client doesn't use. The two internals
+    `TransportStubTest.aPausedObjectStreamLeaksNothingWhenItsConnectionCloses` relies on are
+    unchanged: `MessagePassingQueue.DEFAULT_HIGH_WATER_MARK` is 16, and
+    `VertxConnection.checkAutoRead` stops reading at 8 pending messages. `ReadStreamIterator`,
+    which the `blockingStream` control names, is unchanged.
+  - Where 5.2.5 changes what the client sees, `VertxConnection`: when the channel closes, it
+    hands the messages it holds to their streams (`handleChannelInactive`), then closes the
+    connection, which releases what is left. Checked with probes outside the repository, on JDK
+    21: a paused object stream whose whole response had arrived, 20 one-byte messages and the
+    end, fails nothing when the server's close or the client's 1 s idle timeout closes its
+    connection, and once resumed delivers the 20 bytes and its end; on 5.2.3 and 5.2.4 it failed
+    at the close ("The object stream failed: Connection was closed"). A response cut short fails at
+    the close, even while paused, on all three. The tests and the manual's "Reads and their
+    connections" now say so (see "The fix, shown" under the read-ahead leak in "Fixed known
+    issues").
+  - What else that handover does (owner decisions, 2026-12-17):
+    - The stream's end, handed over at the close, puts the connection back in the pool before
+      Vert.x marks it closed, so a request waiting for a connection can be handed it and fail
+      unsent: recorded as a known issue (see "Known issues").
+    - For 9 of the 10 kinds of write, that failure reported the outcome unknown,
+      `isOutcomeUnknown()` `true`, as
+      `TransportStubTest#aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnown` showed
+      before the fix (one test then, split by caller kind on 2026-12-18; see R2): an R2 bug, fixed
+      first (owner decision, 2026-12-17). The transport counted a
+      buffered request as sent at `end()`, and a streamed one at its final write, even when that
+      write failed; a request no longer counts as sent once the transport reports that it failed
+      the write that completed it (see R2 and "Which failures are unknown").
+    - The docs said that once an object stream's whole body has arrived, read or not, its
+      connection is back in the pool. They now say that a paused stream that hasn't taken its end
+      keeps its connection until it is read or cancelled (owner decision, 2026-12-17): in the
+      waiting-request test and probes, the waiting request gets no connection until the stream's
+      closes, on 5.2.4 and 5.2.5 alike.
+    - A request reset while its bytes are queued, on a client left open, still keeps its
+      connection until they are written, an idle timeout or the server closes it: recorded as a
+      known issue too (owner decision, 2026-12-17; see "Known issues").
 - **The rules for idiomatic Vert.x Java libraries** (owner decision, 2026-12-13):
   [`VERTX_LIBRARY_RULES.md`](VERTX_LIBRARY_RULES.md) is an identical copy of its master copy,
   never edited here: a change goes to the master copy first. AGENTS.md references it and starts
@@ -2645,75 +2783,138 @@ part uploads. Design decisions (owner, 2026-11-22):
         pipe does when its source fails; a consumer started after the end fails with "The object
         stream has already ended"; and `blockingStream()` is overridden, to fail at once on a
         stream already over and to resume an open one, as `collect` does (R1, case 13).
-  13. The release commit and its 15-minute validation soak; then the owner's 8-hour soak
+  13. The bump to Vert.x 5.2.5 (owner decision, 2026-12-17; see "Vert.x 5.2.5 for
+      `1.0.0-RC.3`"), by the procedure of step 2: the re-check of every internal API, of the two
+      Vert.x internals `TransportStubTest.aPausedObjectStreamLeaksNothingWhenItsConnectionCloses`
+      relies on and of the `blockingStream` control, the #6614 reproducer run again outside the
+      repository, the removal of the #6614 known issue, and the Ceph suites run locally. With it
+      (owner decisions, 2026-12-17): the R2 fix for a write the transport failed, the known issues
+      of a waiting request handed a closing connection and of a reset with queued bytes on a client
+      left open, and the docs' wording of when an object stream gives its connection back. Then
+      (owner decisions, 2026-12-18, after a review): `putFile`'s single PutObject decided when it
+      settles, `putObject(ReadStream)` ignoring empty buffers (see "Phase 4 — streaming
+      uploads"), the known issue's test run on all four caller kinds, and the wording of the known
+      issue's outcome and of a request the server never got whole, in the docs and the transport's
+      comments.
+  14. The release commit and its 15-minute validation soak; then the owner's 8-hour soak
       (gate 5), the `Ceph RGW` and `Release dry run` workflows on `master`, and the release note
       (see "Phase 6 — release checklist"). The tag, its push and publishing wait for the
       owner's explicit go-ahead.
 
 ### Known issues (owner decision, 2026-12-04)
-- **A reset request can keep its connection, and closing waits for it** (Vert.x 5.2.3 and 5.2.4;
-  R1 and R4). Vert.x closes the connection of an HTTP/1.1 request reset while its bytes are still
-  queued only once they are written, and `HttpClient.close()` and `shutdown(timeout)` leave a
-  connection already closing alone. In this library, an upload that fails, or whose client is
-  closed, while a part or file range is stuck that way (the server or the network stopped taking
-  it) keeps its connection, and `close()`, an undeploy or `Vertx.close()` waits for it, until an
-  idle timeout (`HttpClientOptions.setIdleTimeout`) or the server closes it.
-  - Reproducer (plain Vert.x 5.2.3, no library code, kept outside the repository): a
-    `java.net.ServerSocket` that accepts and never reads, 64 KiB socket buffers, a `PUT` with
-    `Content-Length: 8388608` written as eight 1 MiB buffers, then `request.reset()` or
-    `request.connection().close()`, then `HttpClient.close()`, or `request.reset()`, then
-    `HttpClient.shutdown(2 s)`: the Future never completes and the socket stays open; with a 2 s
-    idle timeout it completes after about 2 s. Undeploying the verticle that created the
-    `HttpClient`, or closing Vert.x, after the reset doesn't complete either, and completes after
-    about 2 s with the idle timeout. The same on Java 11, 21 and 25.
-  - Upstream: Vert.x issue #6614 (https://github.com/eclipse-vertx/vert.x/issues/6614). Still
-    present on `5.2.4-SNAPSHOT` (build `5.2.4-20261204.064211-52`, the `5.2` branch) and on
-    `master` (`5.3.0-SNAPSHOT`, build `5.3.0-20261204.052759-124`), checked 2026-12-04: the
-    reproducer gives the same output, and the code involved (`VertxConnection.writeClose`, its
-    `ShutdownEvent` handling) is unchanged. A different bug from #6589 (fixed by PR #6597, which
-    that `5.2.4-SNAPSHOT` build already includes). Still present in 5.2.4, released on 2026-12-09:
-    with `vertx-core` 5.2.4 from Maven Central, the reproducer gives the same outcomes on Java 11,
-    21 and 25 (2026-12-12).
-  - In the library: no workaround. The docs require an idle timeout in production (the
-    `close()` javadoc, the manual's "Transport options" and "Closing", the README's "Timeouts"
-    and "Graceful shutdown"), AGENTS.md records the issue, and the stalled-server stub tests set a
-    1 s idle timeout.
-  - Removal: when a Vert.x release fixes #6614, the bump to that release runs the reproducer and
-    the stalled-server tests without the idle timeout. Once they pass, the bump removes the docs'
-    notes, the AGENTS.md entry, this entry and the tests' idle timeout.
+- **A waiting request handed a closing connection fails unsent** (Vert.x 5.2.5 behavior, recorded
+  on 2026-12-17 by owner decision). A paused object stream that hasn't taken its end keeps its
+  connection until it is read or cancelled. When the server or the client's idle timeout closes
+  that connection once the whole response has been received, Vert.x 5.2.5 first hands the stream
+  the messages it held for it, end included (`VertxConnection.handleChannelInactive`, added by PR
+  #6663, the fix of Vert.x issue #6660): the response ends, its stream's close puts the connection
+  back in the pool, and the pool hands it to a request waiting for a connection before Vert.x
+  marks the connection closed. On the connection's event loop this runs in one task: the request's
+  write to the closed channel fails at once, then Vert.x fails the request with "Connection was
+  closed". A request made on a worker or a virtual thread asks the connection for a stream from a
+  later task on its context's event loop; when that is the connection's own, the connection is
+  marked closed by then, and the request fails at once with the same message. The stream ends
+  normally once read. No principle is broken: the request completes, with a failure whose outcome
+  is known since the R2 fix of 2026-12-17 (see R2), and holds nothing.
+  - Shown on JDK 21 with a pool of one connection, a paused stream whose 20 one-byte messages and
+    end the server had sent, and a write waiting for the connection. Whether the write is handed
+    the closing connection depends on where the paused stream runs, not on the write's caller
+    (corrected on 2026-12-18: the runs of 2026-12-17 made both calls on the same caller, and this
+    record tied the difference to the write's). The stream's close, which puts the connection back
+    in the pool, runs inside the task that closes the connection only when the stream's context
+    runs on that event loop's thread: a stream read on an event loop or from a non-Vert.x thread.
+    A stream read on a worker or a virtual thread closes later, on its own thread, usually once the
+    event loop has removed the closed connection from the pool, and the write gets a new
+    connection. With 5.2.5, when the server closes the connection:
+    - With the stream read from the test's thread or on an event loop, the write failed unsent on
+      all four caller kinds in every run: 11 runs of the 72 cases of `TransportStubTest`'s four
+      tests (one event loop; see R2), and 90 runs per caller kind (5 per kind of operation) with
+      the stream read on an event loop, with one event loop and with Vert.x's default number
+      (checked 2026-12-18).
+    - With the stream and the write made by the same caller, the write failed unsent in all 40
+      runs on an event loop and on a non-Vert.x thread (all 90 on 2026-12-18), in 4 of 40 on a
+      virtual thread (11 of 90) and in none of 40 on a worker (none of 90), which got a new
+      connection. When the client's 1 s idle timeout closes the connection, in all 10 runs on an
+      event loop and on a non-Vert.x thread, and in none of 10 on a worker and on a virtual thread.
+    - No run reported the outcome unknown. The code allows it in a rare interleaving, with more
+      than one event loop: a write that gets the connection on another event loop while the
+      connection's own is still closing it fails only after the request, which leaves the outcome
+      unknown, the safe answer (owner decision, 2026-12-18: the manual doesn't rule it out).
+    - With 5.2.4, the stream failed at the close, and the waiting request got a new connection in
+      every run: 3 with a plain Vert.x client and 3 with the client, where the server closes the
+      connection; all 18 kinds of operation of the tests below; and 10 per caller kind with the
+      idle timeout.
+  - Reproducer, kept outside the repository: `PausedCloseProbeTest`, which runs the case with a
+    plain Vert.x `HttpClient` and with the client.
+  - In the library: no workaround. The request fails with an `S3ClientException`, "S3 request
+    failed: Connection was closed", its outcome known (`isOutcomeUnknown()` `false`, or `true` in
+    the rare interleaving above), so it can be repeated.
+    `TransportStubTest#aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnAnEventLoop`,
+    `#aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnAWorker`,
+    `#aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnAVirtualThread` and
+    `#aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnANonVertxThread` run it for
+    the 18 kinds of operation on each caller kind (see R2). The manual notes it under "Reads and
+    their connections", the release note under "Known issues", and AGENTS.md records it under
+    "S3 conventions".
+  - Upstream: not reported; the owner files upstream reports (§8 of the rules). The `5.2` branch
+    is unchanged since the 5.2.5 tag but for its version; `master` (`5.3`) handles the messages of
+    a closed connection differently, untested (checked 2026-12-17).
+  - Removal: once a Vert.x release no longer hands a waiting request a connection that is closing,
+    as the reproducer's waiting request shows by getting a new connection.
+- **A reset with queued bytes on a client left open keeps its connection until the idle timeout**
+  (Vert.x 5.2.4 and 5.2.5 behavior, recorded on 2026-12-17 by owner decision; R4). Resetting an
+  HTTP/1.1 request closes its connection, and Vert.x first writes out whatever is queued for it
+  (`VertxConnection.writeClose` flushes, then closes the channel once the flush completes). So
+  when an upload fails while a request's bytes are still queued, because the server or the
+  network stopped taking them, the connection stays open until they are written, an idle timeout
+  (`HttpClientOptions.setIdleTimeout`) or the server closes it, while the client stays open.
+  Closing the client closes it since 5.2.5 (Vert.x issue #6614, see "Fixed known issues").
+  - Reproducer, kept outside the repository: the one of #6614. Its case 10 (`request.reset()`
+    alone) and case 11 (`request.connection().close()` alone), with the client left open, find
+    the connection still open after 10 s, on 5.2.4 and 5.2.5 alike (JDK 21, 2026-12-17).
+  - In the library: no workaround. The idle timeout the docs require in production bounds it. The
+    manual notes it under "Closing", the README under "Graceful shutdown", the release note under
+    "Known issues", and AGENTS.md records it under "S3 conventions".
+  - Upstream: not reported; the owner files upstream reports (§8 of the rules). PR #6671, the fix
+    of #6614, made closing the client close such a connection; with the client left open, it
+    stays open.
+  - Removal: once a Vert.x release closes such a connection without waiting for its queued bytes,
+    as the reproducer's cases 10 and 11 show.
 - **A full, bounded event-loop task queue loses completions from other threads** (Vert.x 5.2.4
-  and Netty 4.2.22.Final behavior, recorded on 2026-12-12 by owner decision; R1 and R4). Only
-  when an application bounds Netty's queue with `io.netty.eventLoop.maxPendingTasks` and it is
-  full, completing a context-bound promise from another thread throws
+  and 5.2.5, and Netty 4.2.22.Final, behavior, recorded on 2026-12-12 by owner decision; R1 and
+  R4). Only when an application bounds Netty's queue with `io.netty.eventLoop.maxPendingTasks` and
+  it is full, completing a context-bound promise from another thread throws
   `RejectedExecutionException`, and its listeners never run. That applies to every Future
   completed across threads. In `S3Client.create` specifically, for a client created off the
   context it captures (on a non-Vert.x thread, or on a thread of another `Vertx`) while its
   owner's close already waits for it: `create` throws Vert.x's exception, the owner's close never
   completes, and what the client created is never closed; on the failure path, Vert.x's
   exception replaces the original one.
-  - Not reproduced; read in the 5.2.4 sources. `FutureBase.emitResult` hands the listeners of a
-    promise completed off its context to `ContextInternal.execute`, which on an event-loop
-    context is Netty's `eventLoop.execute` (`EventLoopExecutor.execute`). When the bounded queue
+  - Not reproduced; read in the 5.2.4 sources, the same in 5.2.5 (checked 2026-12-17).
+    `FutureBase.emitResult` hands the listeners of a promise completed off its context to
+    `ContextInternal.execute`, which on an event-loop context is Netty's `eventLoop.execute`
+    (`EventLoopExecutor.execute`). When the bounded queue
     is full, Netty rejects the task, and the exception reaches the thread completing the promise.
   - In the library: no workaround. A context-less promise would break rule 3, and catching the
     exception would be a workaround. The default queue is unbounded, so an application that
     leaves `io.netty.eventLoop.maxPendingTasks` unset isn't affected. The manual notes it under
     "Contexts and threading" (step 9 of the `1.0.0-RC.3` order of work), and AGENTS.md records it
-    next to Vert.x issue #6614.
+    under "S3 conventions".
   - Upstream (owner decision, 2026-12-13): not a bug. Netty's API documentation gives
     `maxPendingTasks` as the number of pending tasks past which an event loop rejects new ones,
     and its default rejection handler throws `RejectedExecutionException`; the bound is the
     application's choice. So there is no reproducer and no upstream report.
   - Removal: none while the library completes context-bound promises across threads (owner
     decision, 2026-12-13).
-- **Listeners can't run on a closed `Vertx`** (Vert.x 5.2.4 behavior, recorded on 2026-12-13 by
-  owner decision; R1). Every Future the client returns is bound to a context of its `Vertx`
-  (Vert.x rules 2 and 3); with a default `Vertx`, an event-loop context. Once that `Vertx` is
-  closed, it runs nothing there: adding a listener to such a Future throws
+- **Listeners can't run on a closed `Vertx`** (Vert.x 5.2.4 and 5.2.5 behavior, recorded on
+  2026-12-13 by owner decision; R1). Every Future the client returns is bound to a context of its
+  `Vertx` (Vert.x rules 2 and 3); with a default `Vertx`, an event-loop context. Once that `Vertx`
+  is closed, it runs nothing there: adding a listener to such a Future throws
   `RejectedExecutionException` ("event executor terminated") at once, so no listener runs. With
   an `EventExecutorProvider`, the context of a non-Vert.x caller it supplies an executor for runs
   on that executor instead, which `Vertx.close()` doesn't shut down; that case is untested.
-  - Shown by the tests of R1, case 11, on all four caller kinds. Read in the 5.2.4 sources:
+  - Shown by the tests of R1, case 11, on all four caller kinds. Read in the 5.2.4 sources, the
+    same in 5.2.5 (checked 2026-12-17):
     `Vertx.close()` completes once its event loops have terminated
     (`eventLoopGroup.shutdownGracefully` in `VertxImpl`), and `FutureBase.emitResult` hands a
     listener to `ContextInternal.execute`, which a terminated event loop rejects.
@@ -2752,6 +2953,55 @@ part uploads. Design decisions (owner, 2026-11-22):
   while with an explicit `close()` every one did. Fixed by the client owning its `HttpClient`'s
   lifecycle (owner decision, 2026-12-04): see "Known bug in `1.0.0-RC.1`: undeploy and
   `Vertx.close()` didn't abort uploads" under "Release sequence after 1.0.0-RC.1".
+- **A reset request could keep its connection, and closing waited for it** (Vert.x 5.2.3 and
+  5.2.4, so also in `1.0.0-RC.1` and `1.0.0-RC.2`; R1 and R4; recorded on 2026-12-04 by owner
+  decision; fixed in `1.0.0-RC.3` by the bump to Vert.x 5.2.5). Vert.x closed the connection of an
+  HTTP/1.1 request reset while its bytes were still queued only once they were written, and
+  `HttpClient.close()` and `shutdown(timeout)` left a connection already closing alone. In this
+  library, an upload that failed, or whose client was closed, while a part or file range was stuck
+  that way (the server or the network stopped taking it) kept its connection, and `close()`, an
+  undeploy or `Vertx.close()` waited for it, until an idle timeout
+  (`HttpClientOptions.setIdleTimeout`) or the server closed it.
+  - Reproducer (plain Vert.x 5.2.3, no library code, kept outside the repository): a
+    `java.net.ServerSocket` that accepts and never reads, 64 KiB socket buffers, a `PUT` with
+    `Content-Length: 8388608` written as eight 1 MiB buffers, then `request.reset()` or
+    `request.connection().close()`, then `HttpClient.close()`, or `request.reset()`, then
+    `HttpClient.shutdown(2 s)`: the Future never completes and the socket stays open; with a 2 s
+    idle timeout it completes after about 2 s. Undeploying the verticle that created the
+    `HttpClient`, or closing Vert.x, after the reset doesn't complete either, and completes after
+    about 2 s with the idle timeout. The same on Java 11, 21 and 25.
+  - Upstream: Vert.x issue #6614 (https://github.com/eclipse-vertx/vert.x/issues/6614). Still
+    present on `5.2.4-SNAPSHOT` (build `5.2.4-20261204.064211-52`, the `5.2` branch) and on
+    `master` (`5.3.0-SNAPSHOT`, build `5.3.0-20261204.052759-124`), checked 2026-12-04: the
+    reproducer gives the same output, and the code involved (`VertxConnection.writeClose`, its
+    `ShutdownEvent` handling) is unchanged. A different bug from #6589 (fixed by PR #6597, which
+    that `5.2.4-SNAPSHOT` build already includes). Still present in 5.2.4, released on 2026-12-09:
+    with `vertx-core` 5.2.4 from Maven Central, the reproducer gives the same outcomes on Java 11,
+    21 and 25 (2026-12-12). Closed on 2026-12-16, fixed by PR #6671
+    (https://github.com/eclipse-vertx/vert.x/pull/6671), "VertxConnection: a shutdown event closes
+    a connection that is already shutting down", released in 5.2.5 on 2026-12-17.
+  - The fix, shown (2026-12-17, step 13 of the `1.0.0-RC.3` order of work): with `vertx-core`
+    5.2.5, every case of the reproducer completes on Java 11, 21 and 25, the `shutdown(2 s)` one
+    after its 2 s; with 5.2.4, five never complete (the `close()`, `shutdown(2 s)`, undeploy and
+    `Vertx.close()` cases after a reset or a connection close). The three stalled-server tests run
+    without an idle timeout:
+    `StreamingUploadStubTest#aStalledServerPausesTheFileInsteadOfBuffering`,
+    `#closingTheClientReleasesTheConnectionOfAStalledUpload` and
+    `TransportStubTest#streamedRequestResetWithBytesQueuedIsClosedByClosingTheTransport` (renamed
+    from `…IsClosedByTheIdleTimeout`). They pass on 5.2.5; on 5.2.4 (a scratch copy with only
+    `vertx.version` changed), all three hang until the test's 30 s timeout.
+  - What 5.2.5 leaves as it was, not part of #6614: on a client that stays open, the connection of
+    a request reset, or closed, while its bytes are queued still stays open until they are written,
+    an idle timeout or the server closes it, as Vert.x writes out what is queued before it closes a
+    connection (the reproducer's reset alone and connection close alone, with the client left
+    open: the connection is still open after 10 s, on 5.2.4 and 5.2.5 alike, Java 21). The idle
+    timeout the docs require bounds it, and closing the client closes it. Recorded as a known issue
+    of its own (owner decision, 2026-12-17; see "Known issues").
+  - Removed with the fix: the docs' notes (the `close()` javadoc, the manual's "Transport options"
+    and "Closing", the README's "Graceful shutdown"), the AGENTS.md entry, and the stalled-server
+    tests' 1 s idle timeout. The advice to set an idle timeout in production stays: it bounds a
+    request whose server or network goes silent. The manual's "Closing" and the README's
+    "Graceful shutdown" note what 5.2.5 leaves as it was, as a known issue.
 - **A paused object stream's read-ahead leaked when its connection closed** (Vert.x 5.2.3, so also
   in `1.0.0-RC.1` and `1.0.0-RC.2`; R4; owner decision, 2026-12-05; found while checking the docs'
   idle-timeout advice; fixed in `1.0.0-RC.3` by the bump to Vert.x 5.2.4). Vert.x queues the
@@ -2789,6 +3039,17 @@ part uploads. Design decisions (owner, 2026-11-22):
     from, last touched by Vert.x's handler. So a server closing the connection takes the same path,
     as the code reading said. The stalled-server tests show the same for a paused server request
     (see "The stalled-server stub, `1.0.0-RC.3`").
+  - On Vert.x 5.2.5 (2026-12-17, step 13 of the `1.0.0-RC.3` order of work), the connection hands
+    the messages it holds to the paused stream when it closes (Vert.x issue #6660, PR #6663), and
+    releases what is left. So the test runs two cases, both leak-checked: a response cut short,
+    which fails with "The object stream failed: Connection was closed", and one that ended before
+    the stub's close, whose stream is resumed once the client's metrics report the connection
+    closed, and delivers its 20 bytes and its end. Its precondition holds in 5.2.5 (16 and 8, as
+    in 5.2.4). Where the 4 messages and the end are held at the close isn't observable through any
+    public API, so the control is the earlier version: on 5.2.4 (a scratch copy with only
+    `vertx.version` changed), the ended case fails with "Connection was closed" (checked
+    2026-12-17). `ObjectStreamShutdownStubTest` closes the client, undeploys or closes its `Vertx`
+    with such a stream too (R1, case 12).
   - Removed with the fix: the notes in the manual ("Streaming objects of any size") and the README
     ("Timeouts"), and the AGENTS.md entry.
 
@@ -2977,13 +3238,14 @@ the concrete steps.
     decision, 2026-12-13).
   - Step 7 sets the pom back to `1.0.0-SNAPSHOT` in the commit that records this release; the
     README keeps `1.0.0-RC.2`.
-- [ ] Release `1.0.0-RC.3` after the Vert.x 5.2.4 bump, the range metadata and
+- [ ] Release `1.0.0-RC.3` after the Vert.x 5.2.5 bump, the range metadata and
   `S3ClientException.isOutcomeUnknown()`, with its own 8-hour soak (gate 5), by steps 2 to 7
   above (see "Release sequence after 1.0.0-RC.1"). Owner decisions, 2026-12-11:
   - The tag, its push and publishing wait for the owner's explicit go-ahead.
   - When `1.0.0-RC.3` is ready to tag, the owner gets a short release note: the tag, the Maven
     coordinates, the Vert.x and Java versions, the changes since `1.0.0-RC.2`, and the known
-    issues (Vert.x #6614, while it is open upstream).
+    issues. With Vert.x 5.2.5 (owner decision, 2026-12-17), it lists Vert.x #6614 as fixed, and
+    the advisory GHSA-qrvc-vq54-xxg3, whose fix users get with 5.2.5.
   - Owner decisions, 2026-12-13 (see "The rules for idiomatic Vert.x Java libraries" under
     "Release sequence after 1.0.0-RC.1"): this plan's R1–R4 sections come before the release
     commit, and the 8-hour soak runs on that exact commit. The release also needs a report-only

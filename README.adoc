@@ -17,8 +17,24 @@ Formerly `object-storage-client`: see "Migrating from object-storage-client 0.4.
 * Java 11 or later
 * Vert.x 5.2
 
-Tested with Vert.x 5.2.4 on JDK 11, 17, 21 and 25, against Silo `RELEASE.2026-11-12T00-00-00Z` (a
+Tested with Vert.x 5.2.5 on JDK 11, 17, 21 and 25, against Silo `RELEASE.2026-11-12T00-00-00Z` (a
 maintained MinIO fork) and Ceph RGW `v20.2.5`.
+
+The client depends only on `vertx-core`, and of what `vertx-core` brings, uses only
+`vertx-core-logging` directly. Through `vertx-core` 5.2.5, your build gets these, none of them
+optional:
+
+* `io.vertx:vertx-core-logging` 5.2.5
+* Netty 4.2.22.Final: `netty-common`, `netty-buffer`, `netty-transport`,
+`netty-transport-native-unix-common`, `netty-handler`, `netty-handler-proxy`, `netty-codec-base`,
+`netty-codec-socks`, `netty-codec-compression`, `netty-codec-http`, `netty-codec-http2`,
+`netty-codec-http3`, `netty-codec-classes-quic`, `netty-codec-dns`, `netty-resolver` and
+`netty-resolver-dns`
+* `io.netty:netty-tcnative-classes` 2.0.86.Final
+* `com.fasterxml.jackson.core:jackson-core` 2.21.9
+* In a Maven build that runs on JDK 21 or later, also `tools.jackson.core:jackson-core` and
+`tools.jackson.core:jackson-databind` 3.1.9, and `com.fasterxml.jackson.core:jackson-annotations`
+2.21: the `vertx-core` POM adds them in a profile that the JDK running the build activates.
 
 == Dependency
 
@@ -57,12 +73,23 @@ stored nothing: it is `true` only when a request that could change what is store
 result wasn't read. Before repeating such a request, read the state back, as the manual's "Errors"
 section shows. `S3ClientException.outcomeUnknown` and `outcomeKnown` create an exception of either
 kind; the constructor leaves the outcome unknown.
-* *Vert.x 5.2.4* (Netty 4.2.22.Final) instead of 5.2.3. If your build sets the Vert.x version, for
-example by importing the Vert.x BOM, set it to 5.2.4: the next fix comes with it.
+* *Vert.x 5.2.5* (Netty 4.2.22.Final) instead of 5.2.3. If your build sets the Vert.x version, for
+example by importing the Vert.x BOM, set it to 5.2.5: the next three fixes come with it.
 * *Fixed: a paused object stream's read-ahead leaked.* With `1.0.0-RC.1` and `1.0.0-RC.2`, on
 Vert.x 5.2.3, when an idle timeout, the server or the network closed the connection of a paused
 `S3ObjectStream`, the pooled buffers Vert.x had already read for it were never released. The cause
 was in Vert.x (https://github.com/eclipse-vertx/vert.x/issues/6589[issue #6589]), fixed in 5.2.4.
+* *Fixed: closing waited for a stalled upload's connection.* With `1.0.0-RC.1` and `1.0.0-RC.2`, an
+upload that failed, or that closing cut off, while the storage or the network had stopped taking
+its data kept its connection open until an idle timeout or the server closed it, and closing the
+client, undeploying its verticle or closing Vert.x waited for that. Closing now closes that
+connection. The cause was in Vert.x
+(https://github.com/eclipse-vertx/vert.x/issues/6614[issue #6614]), fixed in 5.2.5.
+* *Fixed: a paused object stream failed although its whole body had arrived.* With `1.0.0-RC.1` and
+`1.0.0-RC.2`, when the server or an idle timeout closed the connection of a paused `S3ObjectStream`
+while Vert.x still held the last chunks of its body for it, the stream failed, and those chunks
+were lost. It now gets them, and ends once read. The cause was in Vert.x
+(https://github.com/eclipse-vertx/vert.x/issues/6660[issue #6660]), fixed in 5.2.5.
 * *Fixed: `cancel()` delivered the cancellation from inside itself.* With `1.0.0-RC.1` and
 `1.0.0-RC.2`, an object stream cancelled on an event loop while its response was still arriving
 passed the cancellation to its exception handler before `cancel()` returned. The handler now
@@ -304,11 +331,11 @@ come on top. The 8-hour soak test of `1.0.0-RC.3` re-checks these figures before
 `-XX:MaxDirectMemorySize` caps only Netty's buffers.
 
 *Connection pool.* A request holds a pooled connection while it runs, an object stream until it is
-read to the end or cancelled, or its whole body has arrived, and `putFile` two at a time. Vert.x
-pools 5 connections per host by default and queues the requests beyond them without limit. Size
-`getPoolOptions().setHttp1MaxSize` for the transfers you run at once, and set `setMaxWaitQueueSize`
-to fail fast instead of queueing without bound. With virtual-hosted-style addressing each bucket is
-a separate host, with its own pool.
+read to the end or cancelled, unless its body is small enough to arrive whole before it is read,
+and `putFile` two at a time. Vert.x pools 5 connections per host by default and queues the requests
+beyond them without limit. Size `getPoolOptions().setHttp1MaxSize` for the transfers you run at
+once, and set `setMaxWaitQueueSize` to fail fast instead of queueing without bound. With
+virtual-hosted-style addressing each bucket is a separate host, with its own pool.
 
 *Timeouts.* Set an idle timeout in production: it's what bounds a request whose server or network
 goes silent. Neither Vert.x nor the client sets one, so without it such a request waits until the
@@ -332,9 +359,9 @@ and leave no parts behind unless an abort didn't finish in time. Stop taking new
 the readiness probe, stop the HTTP server), let the transfers in flight finish within
 `terminationGracePeriodSeconds`, then close. A cleanup job using `listMultipartUploads` finds the
 multipart uploads left behind: presigned uploads whose completion was interrupted, and uploads whose
-abort didn't finish in time. An upload that fails, or is cut off, while the storage or the network
-has stopped taking its data keeps its connection until the idle timeout or the server closes it, and
-closing Vert.x waits for that (a known issue of Vert.x 5.2.3 and 5.2.4).
+abort didn't finish in time. Known issue (Vert.x 5.2.4 and 5.2.5): an upload that fails while the
+storage or the network has stopped taking its data keeps its connection until the data is written,
+the idle timeout or the server closes it, or the client is closed.
 
 *Endpoints.* The client can reach the storage at an in-cluster address while presigned URLs point
 to the public one: set `setPublicEndpoint`. The URL's host is signed, so an ingress or proxy in
@@ -357,7 +384,8 @@ Maven Central. The API was rewritten, not migrated: replace the dependency and u
 * *Coordinates and package:* `io.github.emadalblueshi:object-storage-client` becomes
 `io.github.emadalblueshi:vertx-s3-client`, and the package
 `io.github.emadalblueshi.objectstorage.client.s3` becomes `io.github.emadalblueshi.vertx.s3`. It
-needs Java 11 and Vert.x 5.2, and depends only on `vertx-core` (no Vert.x Web Client, no Jackson).
+needs Java 11 and Vert.x 5.2, and depends only on `vertx-core` (no Vert.x Web Client, and no
+Jackson but what `vertx-core` brings: see "Requirements").
 * *Configuration:* instead of `S3AuthOptions` and the `WebClientOptions` host, port and SSL, set the
 endpoint URI, the region and `S3Credentials`. None of them has a default. Transport settings move
 to `getHttpClientOptions()` and `getPoolOptions()`.

@@ -48,6 +48,9 @@ import io.github.emadalblueshi.vertx.s3.S3ObjectMetadata;
 import io.github.emadalblueshi.vertx.s3.S3ObjectStream;
 import io.github.emadalblueshi.vertx.s3.S3PutObjectOptions;
 import io.github.emadalblueshi.vertx.s3.S3ServiceException;
+import io.github.emadalblueshi.vertx.s3.context.CallerContext;
+import io.github.emadalblueshi.vertx.s3.context.CallerKind;
+import io.vertx.core.Context;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
 import io.vertx.core.MultiMap;
@@ -55,11 +58,13 @@ import io.vertx.core.Promise;
 import io.vertx.core.ThreadingModel;
 import io.vertx.core.VerticleBase;
 import io.vertx.core.Vertx;
+import io.vertx.core.VertxOptions;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.HttpServerResponse;
+import io.vertx.core.metrics.MetricsOptions;
 import io.vertx.core.net.HostAndPort;
 import io.vertx.core.net.PemKeyCertOptions;
 import io.vertx.core.net.PemTrustOptions;
@@ -143,6 +148,8 @@ class TransportStubTest {
         }
         if (stub.thenClose) {
           request.connection().close();
+        } else if (stub.endThenClose) {
+          response.end().onComplete(ended -> stub.closeAfter.onComplete(signal -> request.connection().close()));
         } else if (!stub.withholdEnd) {
           response.end();
         } // else: the response stays open until the client closes the connection
@@ -524,37 +531,121 @@ class TransportStubTest {
   }
 
   /**
-   * A buffered request counts as sent once its whole body is handed to the transport, whatever
-   * part of it went out: a write cut off mid-body leaves the outcome unknown. The stub closes the
-   * connection at the first chunk of an 8 MiB body, so it never gets the whole body, whatever
-   * else it reads before the close.
+   * A buffered request whose write the transport fails never got out whole, though its whole body
+   * was handed to the transport and part of it went out: short of its Content-Length, it can't be
+   * stored, so the outcome is known. The client is closed while the body's bytes are still queued
+   * for a server that stopped reading: one 8 MiB body is more than the fixed socket buffers and the
+   * paused server can hold, so bytes are queued whatever the timing. Closing the client closes the
+   * connection (since Vert.x 5.2.5), which fails the write before it fails the request.
    */
   @Test
-  void aBufferedWriteCutOffMidBodyLeavesTheOutcomeUnknown(VertxTestContext testContext) {
-    int size = 8 * 1024 * 1024;
-    AtomicLong received = new AtomicLong();
-    vertx.createHttpServer()
-      .requestHandler(request -> request.handler(chunk -> {
-        if (received.getAndAdd(chunk.length()) == 0) {
-          request.connection().close();
-        }
-      }))
+  void aBufferedWriteCutOffMidBodyLeavesTheOutcomeKnown(VertxTestContext testContext) {
+    Promise<Void> headReceived = Promise.promise();
+    vertx.createHttpServer(new HttpServerOptions().setReceiveBufferSize(4 * 1024))
+      .requestHandler(request -> {
+        request.pause();
+        headReceived.tryComplete();
+      })
       .listen(0, "localhost")
-      .compose(cutting -> {
-        S3Client client = S3Client.create(vertx, options(cutting.actualPort(), false));
-        return client.putObject("bucket", "key", Buffer.buffer(new byte[size]))
-          .<Void>transform(ar -> {
+      .compose(stalled -> {
+        S3ClientOptions options = options(stalled.actualPort(), false);
+        options.getHttpClientOptions().setSendBufferSize(64 * 1024);
+        S3Client client = S3Client.create(vertx, options);
+        Future<String> write = client.putObject("bucket", "key", Buffer.buffer(new byte[8 * 1024 * 1024]));
+        return headReceived.future()
+          .compose(v -> client.close())
+          .compose(v -> write.<Void>transform(ar -> {
             testContext.verify(() -> {
               S3ClientException failure = assertInstanceOf(S3ClientException.class, ar.cause());
-              assertTrue(failure.isOutcomeUnknown(), "sent: its whole body was handed to the transport");
-              assertTrue(received.get() > 0 && received.get() < size, () -> "the stub got " + received.get());
+              assertTrue(failure.getMessage().startsWith("S3 request failed: "), failure.getMessage());
+              assertFalse(failure.isOutcomeUnknown(), "its write failed: the whole body never got out");
             });
             return Future.succeededFuture();
-          })
-          .eventually(client::close)
-          .eventually(cutting::close);
+          }))
+          .eventually(stalled::close);
       })
       .onComplete(testContext.succeedingThenComplete());
+  }
+
+  /**
+   * A request that waits for the pool's one connection, which a paused object stream holds, and
+   * that Vert.x 5.2.5 hands that connection as the server closes it, fails without being sent,
+   * whatever the operation and the kind of caller, and its outcome is known: the server never got
+   * it (a known issue; with Vert.x 5.2.4, the request got a new connection). The stream's response
+   * has ended, but Vert.x holds its last messages, its end included, on the connection while the
+   * stream is paused, so the connection isn't back in the pool when the request asks for it. The
+   * stub closes the connection once the client's metrics report the request queued for a
+   * connection. Vert.x then hands the stream the messages it held, which frees the connection, and
+   * the pool hands it to the request before Vert.x has marked it closed.
+   * <p>
+   * The stream is read from the test's thread, and the client's {@code Vertx} has one event loop,
+   * so the stream frees the connection inside the task that closes it, on the only event loop. A
+   * request made on an event loop or from a non-Vert.x thread gets the connection in that task,
+   * before it is marked closed: its write fails at once, then the request. One made on a worker or
+   * a virtual thread asks the connection for a stream from a later task on that event loop, once
+   * the connection is marked closed, and fails at once. Either way, this order holds whatever the
+   * timing.
+   */
+  @ParameterizedTest
+  @EnumSource(Operation.class)
+  void aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnAnEventLoop(Operation operation)
+      throws Exception {
+    aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnown(CallerKind.EVENT_LOOP, operation);
+  }
+
+  @ParameterizedTest
+  @EnumSource(Operation.class)
+  void aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnAWorker(Operation operation)
+      throws Exception {
+    aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnown(CallerKind.WORKER, operation);
+  }
+
+  @ParameterizedTest
+  @EnumSource(Operation.class)
+  @Tag("virtual-threads")
+  void aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnAVirtualThread(Operation operation)
+      throws Exception {
+    aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnown(CallerKind.VIRTUAL_THREAD, operation);
+  }
+
+  @ParameterizedTest
+  @EnumSource(Operation.class)
+  void aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnownOnANonVertxThread(Operation operation)
+      throws Exception {
+    aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnown(CallerKind.NON_VERTX_THREAD, operation);
+  }
+
+  private void aWaitingRequestHandedAClosingConnectionFailsWithItsOutcomeKnown(CallerKind kind, Operation operation)
+      throws Exception {
+    Promise<Void> close = Promise.promise();
+    responder.set(c -> c.uri.equals("/bucket/read")
+      ? new Stub(200, Buffer.buffer(new byte[20])).chunked().endThenCloseAfter(close.future())
+      : new Stub(200, ""));
+    S3ClientOptions options = options(http.actualPort(), false);
+    options.getHttpClientOptions().setMaxChunkSize(1);
+    options.getPoolOptions().setHttp1MaxSize(1);
+    ConnectionCount connections = new ConnectionCount();
+    Vertx own = Vertx.builder()
+      .with(new VertxOptions().setEventLoopPoolSize(1).setMetricsOptions(new MetricsOptions().setEnabled(true)))
+      .withMetrics(connections).build();
+    try {
+      S3Client client = S3Client.create(own, options);
+      S3ObjectStream stream = await(client.getObjectStream("bucket", "read"));
+      CallerContext caller = await(CallerContext.deploy(own, kind));
+      Future<Object> request = caller.assertCompletesOnCallerContext(context -> run(operation, client, own).mapEmpty());
+      await(connections.queued(2)); // the stream's request for a connection, then this one's
+      close.complete();
+      Throwable failure = await(request.transform(ar -> Future.succeededFuture(ar.cause())));
+      S3ClientException exception = assertInstanceOf(S3ClientException.class, failure, "the request failed");
+      assertEquals("S3 request failed: Connection was closed", exception.getMessage());
+      assertFalse(exception.isOutcomeUnknown(), "nothing was sent");
+      assertEquals(1, requests.get(), "the stub got the stream's request only");
+      assertEquals(1, connections.opened.get(), "no other connection");
+      assertNotNull(stream);
+      await(client.close());
+    } finally {
+      await(own.close());
+    }
   }
 
   /**
@@ -615,6 +706,14 @@ class TransportStubTest {
 
   /** Runs {@code operation} with small arguments; it fails against the stubs of the tests above. */
   private Future<?> run(Operation operation, S3Client client) {
+    return run(operation, client, vertx);
+  }
+
+  /**
+   * Like {@link #run(Operation, S3Client)}, with the source stream and the temporary file on
+   * {@code on}'s contexts.
+   */
+  private Future<?> run(Operation operation, S3Client client, Vertx on) {
     switch (operation) {
       case LIST_BUCKETS:
         return client.listBuckets();
@@ -629,9 +728,9 @@ class TransportStubTest {
       case PUT_OBJECT:
         return client.putObject("bucket", "key", Buffer.buffer("hello"));
       case PUT_OBJECT_FROM_A_STREAM:
-        return putFromAStream(client, "hello");
+        return putFromAStream(on, client, "hello");
       case PUT_FILE:
-        return tempFile("hello").compose(path -> client.putFile("bucket", "key", path));
+        return tempFile(on, "hello").compose(path -> client.putFile("bucket", "key", path));
       case GET_OBJECT:
         return client.getObject("bucket", "key");
       case GET_OBJECT_STREAM:
@@ -658,19 +757,19 @@ class TransportStubTest {
   }
 
   /** {@code putObject} from a stream of one chunk: one PutObject, sent when the stream ends. */
-  private Future<String> putFromAStream(S3Client client, String content) {
-    ScriptedReadStream source = new ScriptedReadStream(vertx.getOrCreateContext());
+  private static Future<String> putFromAStream(Vertx on, S3Client client, String content) {
+    ScriptedReadStream source = new ScriptedReadStream(on.getOrCreateContext());
     Future<String> upload = client.putObject("bucket", "key", source);
     source.whenResumed().compose(v -> source.emit(content)).compose(v -> source.end());
     return upload;
   }
 
   /** A temporary file with {@code content}, deleted when the JVM exits. */
-  private Future<String> tempFile(String content) {
-    return vertx.fileSystem().createTempFile("vertx-s3-upload-", ".bin")
+  private static Future<String> tempFile(Vertx on, String content) {
+    return on.fileSystem().createTempFile("vertx-s3-upload-", ".bin")
       .compose(path -> {
         new java.io.File(path).deleteOnExit();
-        return vertx.fileSystem().writeFile(path, Buffer.buffer(content)).map(path);
+        return on.fileSystem().writeFile(path, Buffer.buffer(content)).map(path);
       });
   }
 
@@ -861,24 +960,22 @@ class TransportStubTest {
 
   /**
    * A streamed request reset while bytes are still queued for a server that stopped reading fails,
-   * and closing the transport completes: Vert.x closes the connection of a request reset with bytes
-   * queued only once they are written, which never happens here, so closing waits until the
-   * connection's 1 s idle timeout closes it (Vert.x issue #6614, a known issue, see "Known issues"
-   * in {@code docs/REVAMP_PLAN.md}). One chunk is more than the fixed socket buffers and the paused
-   * server can hold, so bytes are queued whatever the timing. The server is an HTTP server that
-   * pauses every request, so the leak check also covers the body it had queued when its connection
-   * closes (Vert.x issue #6589, fixed in Vert.x 5.2.4). The idle timeout may fire before the reset,
-   * even before the request is open: nothing waits for a step it can preempt, and every check holds
-   * in either order.
+   * and closing the transport completes, with no idle timeout set: it closes the connection, whose
+   * queued bytes are never written here (Vert.x issue #6614, fixed in Vert.x 5.2.5; with 5.2.4, the
+   * connection stayed open, and closing waited for it, until an idle timeout or the server closed
+   * it). One chunk is more than the fixed socket buffers and the paused server can hold, so bytes
+   * are queued whatever the timing. The server is an HTTP server that pauses every request, so the
+   * leak check also covers the body it had queued when its connection closes (Vert.x issue #6589,
+   * fixed in Vert.x 5.2.4).
    */
   @Test
-  void streamedRequestResetWithBytesQueuedIsClosedByTheIdleTimeout(VertxTestContext testContext) {
+  void streamedRequestResetWithBytesQueuedIsClosedByClosingTheTransport(VertxTestContext testContext) {
     vertx.createHttpServer(new HttpServerOptions().setReceiveBufferSize(4 * 1024))
       .requestHandler(io.vertx.core.http.HttpServerRequest::pause)
       .listen(0, "localhost")
       .compose(stalled -> {
         S3ClientOptions options = options(stalled.actualPort(), false);
-        options.getHttpClientOptions().setSendBufferSize(64 * 1024).setIdleTimeout(1);
+        options.getHttpClientOptions().setSendBufferSize(64 * 1024);
         Transport transport = new Transport(vertx, ClientConfig.from(options));
         ScriptedReadStream body = pausedSource();
         Transport.StreamedExchange exchange = transport.executeStreamed(ContextSupport.capture(vertx),
@@ -1877,7 +1974,7 @@ class TransportStubTest {
    * handlers but has neither resumed the stream nor fetched from it, so nothing can wake it; only
    * once the test resumes the stream does the reader get the whole object. The test waits for the
    * reader to wait there, an event, never for a time. It names Vert.x's iterator
-   * ({@code ReadStreamIterator.awaitProgress} in Vert.x 5.2.4): if Vert.x renamed it, or started
+   * ({@code ReadStreamIterator.awaitProgress} in Vert.x 5.2.5): if Vert.x renamed it, or started
    * resuming the stream, the control would fail, and the override would need a second look.
    */
   @Test
@@ -2002,61 +2099,113 @@ class TransportStubTest {
   }
 
   /**
-   * When the connection of a paused object stream closes while body data is queued for it, Vert.x
-   * releases that data: paranoid leak detection reports nothing (Vert.x issue #6589, fixed in
-   * Vert.x 5.2.4). Nothing depends on timing:
+   * When the connection of a paused object stream closes while Vert.x holds body messages on the
+   * connection for it, nothing leaks: paranoid leak detection reports nothing. Vert.x 5.2.5 hands
+   * the messages it holds to the stream when the connection closes, copying their data (Vert.x
+   * issue #6660, fixed in Vert.x 5.2.5); 5.2.4 released them unread, and 5.2.3 leaked them (Vert.x
+   * issue #6589, fixed in Vert.x 5.2.4). The stub sends the 20-byte body, then closes the
+   * connection, with the response cut off or ended:
    * <ul>
-   *   <li>The client's maximum chunk size is 1 byte, so each byte of the 20-byte body is a message
-   *   of its own, however the bytes arrive.</li>
-   *   <li>The stream is paused from the head on and never resumed, so its queue takes the first 16
-   *   messages, up to its high-water mark, and then Vert.x pauses the connection, which queues the
-   *   other 4.</li>
-   *   <li>Vert.x stops reading from a paused connection only once 8 messages are queued, so this
-   *   one reads on, past the body to the stub's close (TCP keeps the order), and closes with 4
-   *   messages queued.</li>
+   *   <li>Cut off: the stream fails, while paused.</li>
+   *   <li>Ended: nothing fails, and once resumed, the stream delivers the whole body and its end.
+   *   With Vert.x 5.2.4, it failed with "Connection was closed", since Vert.x released the
+   *   messages it held, the end included (checked 2026-12-17): the control that the connection
+   *   holds messages when it closes.</li>
+   * </ul>
+   * Nothing depends on timing:
+   * <ul>
+   *   <li>The client's maximum chunk size is 1 byte, so each byte of the body is a message of its
+   *   own, however the bytes arrive.</li>
+   *   <li>The stream is paused from the head on, so its queue takes the first 16 messages, up to its
+   *   high-water mark, and then Vert.x pauses the connection, which holds the other 4, and the end
+   *   of an ended response.</li>
+   *   <li>Vert.x stops reading from a paused connection only once 8 messages are held, so this one
+   *   reads on, past the body to the stub's close (TCP keeps the order), and closes holding 4 or 5
+   *   messages.</li>
+   *   <li>The stream is resumed only once Vert.x has reported the connection closed, through its
+   *   metrics SPI ({@link ConnectionCount}), by which time it has handed over or released the
+   *   messages it held.</li>
    * </ul>
    * The client runs on a {@code Vertx} of its own, closed before the leak check, so nothing that
-   * could hold the queued messages is still reachable.
+   * could hold the messages is still reachable.
    */
-  @Test
-  void aPausedObjectStreamLeaksNothingWhenItsConnectionCloses() throws Exception {
+  @ParameterizedTest(name = "response ended before the close: {0}")
+  @ValueSource(booleans = {false, true})
+  void aPausedObjectStreamLeaksNothingWhenItsConnectionCloses(boolean ended) throws Exception {
     NettyLeaks.install();
     Class<?> detector = Class.forName("io.netty.util.ResourceLeakDetector");
     assertEquals("PARANOID", String.valueOf(detector.getMethod("getLevel").invoke(null)));
     // Anything pending is another test's leak: fail with it rather than take it for this one's
     assertEquals("", NettyLeaks.collect(), "leaks reported before the test");
-    Throwable failure = failureOfAPausedStreamWhoseConnectionCloses();
-    assertFalse(assertInstanceOf(S3ClientException.class, failure).isOutcomeUnknown(), "a read");
-    assertEquals("The object stream failed: Connection was closed", failure.getMessage());
+    PausedStream stream = aPausedStreamWhoseConnectionCloses(ended);
+    if (ended) {
+      assertNull(stream.failure, "no failure");
+      assertEquals(20, stream.bytes, "the whole body");
+      assertTrue(stream.ended, "the end");
+    } else {
+      assertFalse(assertInstanceOf(S3ClientException.class, stream.failure).isOutcomeUnknown(), "a read");
+      assertEquals("The object stream failed: Connection was closed", stream.failure.getMessage());
+    }
     assertEquals("", NettyLeaks.collect(), "leaks reported once the connection closed");
   }
 
   /**
    * Gets a 20-byte object as a stream, from a client on its own {@code Vertx} with a maximum chunk
-   * size of 1 byte, and never resumes it; the stub sends the body in one chunk, then closes the
-   * connection. Returns the stream's failure once that {@code Vertx} is closed.
+   * size of 1 byte; the stub sends the body in one chunk, ends the response if {@code ended}, then
+   * closes the connection. Once Vert.x has reported the connection closed, resumes the stream if
+   * the response ended, and returns what the stream delivered once it has ended or failed, and that
+   * {@code Vertx} is closed.
    */
-  private Throwable failureOfAPausedStreamWhoseConnectionCloses() throws Exception {
-    responder.set(c -> new Stub(200, Buffer.buffer(new byte[20])).chunked().thenClose());
+  private PausedStream aPausedStreamWhoseConnectionCloses(boolean ended) throws Exception {
+    responder.set(c -> ended ? new Stub(200, Buffer.buffer(new byte[20])).chunked().endThenClose()
+      : new Stub(200, Buffer.buffer(new byte[20])).chunked().thenClose());
     S3ClientOptions options = options(http.actualPort(), false);
     options.getHttpClientOptions().setMaxChunkSize(1);
-    Vertx own = Vertx.vertx();
+    ConnectionCount connections = new ConnectionCount();
+    Vertx own = Vertx.builder().with(new VertxOptions().setMetricsOptions(new MetricsOptions().setEnabled(true)))
+      .withMetrics(connections).build();
     try {
       S3Client client = S3Client.create(own, options);
-      Promise<Throwable> failed = Promise.promise();
+      PausedStream paused = new PausedStream();
+      Promise<Void> over = Promise.promise();
+      Promise<Context> opened = Promise.promise();
       client.getObjectStream("bucket", "key").onComplete(ar -> {
-        if (ar.succeeded()) {
-          ar.result().exceptionHandler(failed::tryComplete);
-        } else {
-          failed.tryFail(ar.cause());
+        if (ar.failed()) {
+          over.tryFail(ar.cause());
+          opened.tryFail(ar.cause());
+          return;
         }
+        paused.stream = ar.result();
+        paused.stream.handler(chunk -> paused.bytes += chunk.length());
+        paused.stream.endHandler(v -> {
+          paused.ended = true;
+          over.tryComplete();
+        });
+        paused.stream.exceptionHandler(e -> {
+          paused.failure = e;
+          over.tryComplete();
+        });
+        opened.complete(Vertx.currentContext());
       });
-      Throwable failure = await(failed.future());
+      Context context = await(opened.future());
+      await(connections.closed(1));
+      if (ended) {
+        context.runOnContext(v -> paused.stream.resume());
+      }
+      await(over.future());
       await(client.close());
-      return failure;
+      return paused;
     } finally {
       await(own.close());
     }
+  }
+
+  /** What a paused object stream delivered, set on its context. */
+  private static final class PausedStream {
+    S3ObjectStream stream;
+    int bytes;
+    boolean ended;
+    Throwable failure;
   }
 
   // --- an object stream open when its client closes: one failure, the connection closed ----------
@@ -2384,6 +2533,24 @@ class TransportStubTest {
     Stub thenClose() {
       thenClose = true;
       return this;
+    }
+
+    boolean endThenClose;
+    Future<Void> closeAfter = Future.succeededFuture();
+
+    /** Ends the response after the chunks, then closes the connection once the end is written. */
+    Stub endThenClose() {
+      endThenClose = true;
+      return this;
+    }
+
+    /**
+     * Ends the response after the chunks, then closes the connection once the end is written and
+     * {@code signal} has completed.
+     */
+    Stub endThenCloseAfter(Future<Void> signal) {
+      closeAfter = signal;
+      return endThenClose();
     }
 
     Promise<Void> backedUp;

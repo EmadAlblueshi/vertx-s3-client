@@ -9,7 +9,7 @@ In a file that uses both libraries, refer to one of them by its fully qualified 
 == Using the client
 
 Add the dependency to your build. It needs Vert.x 5.2 and Java 11 or later. It is tested with
-Vert.x 5.2.4 on JDK 11, 17, 21 and 25, against Silo `RELEASE.2026-11-12T00-00-00Z` (a maintained
+Vert.x 5.2.5 on JDK 11, 17, 21 and 25, against Silo `RELEASE.2026-11-12T00-00-00Z` (a maintained
 MinIO fork) and Ceph RGW `v20.2.5`.
 
 * Maven (in your `pom.xml`):
@@ -96,8 +96,9 @@ it. Cut off, the stream fails.
 * A server may take a while to answer a request that does a lot of work, such as completing a
 large multipart upload.
 
-A longer idle timeout notices a dead connection later, and lets closing wait longer in the known
-issue under "Closing". If no single value suits both your quick requests and your longest copies,
+A longer idle timeout notices a dead connection later, and keeps open longer the connection of an
+upload that failed while the server or the network had stopped taking its data (see "Closing"). If
+no single value suits both your quick requests and your longest copies,
 give the copies a client of their own, with a longer idle timeout.
 
 Never enable `logActivity` in production: it logs the raw traffic, credentials included (see
@@ -135,10 +136,10 @@ between verticles.
 A client created inside a verticle is closed automatically when that verticle is undeployed,
 like a Vert.x `HttpClient`. Otherwise it is closed together with its `Vertx` instance.
 
-Known issue (Vert.x 5.2.4 and Netty 4.2.22.Final): Netty's event-loop task queue has no bound
-unless the application sets one with the `io.netty.eventLoop.maxPendingTasks` system property. With
-a bound, while an event loop's queue is full, a `Future` bound to that event loop and completed from
-another thread can't run its listeners there: the thread completing it gets a
+Known issue (Vert.x 5.2.4 and 5.2.5, Netty 4.2.22.Final): Netty's event-loop task queue has no
+bound unless the application sets one with the `io.netty.eventLoop.maxPendingTasks` system property.
+With a bound, while an event loop's queue is full, a `Future` bound to that event loop and completed
+from another thread can't run its listeners there: the thread completing it gets a
 `RejectedExecutionException`, and the listeners never run. That holds for every Vert.x `Future`,
 the client's included. It also affects `S3Client.create` when it runs off the context it captures
 (on a thread that isn't Vert.x's, or on one of another `Vertx`) and the verticle or `Vertx` that
@@ -321,10 +322,13 @@ A single byte range can be requested with an HTTP `Range` value (`bytes=0-99`, `
 {@link examples.Examples#getObjectRange}
 ----
 
-IMPORTANT: While its body is still arriving, an object stream holds a pooled HTTP connection. Read
-it to the end or cancel it. A stream that is neither consumed nor cancelled keeps its connection
-until an idle timeout (see "Transport options") or the server closes it. Once the whole body has
-arrived, read or not, the connection is back in the pool, and the stream holds only what arrived.
+IMPORTANT: An object stream holds a pooled HTTP connection until it has taken its end: the whole
+of its body, end included, read from the connection. A paused stream takes only part of its body
+ahead of your reads, so a paused stream that hasn't taken its end keeps its connection until it is
+read or cancelled, even once the server has sent the whole body, or until an idle timeout (see
+"Transport options") or the server closes it. Read every stream to the end or cancel it. A body
+small enough to be taken whole puts the connection back in the pool before you read it, and the
+stream then holds what arrived.
 
 [source,$lang]
 ----
@@ -342,18 +346,34 @@ How an object stream ends decides what becomes of its pooled connection:
 
 * *Read to the end*: the connection goes back to the pool for the next request, unless the server
 asked to close it.
-* *Cancelled*: if the response is still arriving, `cancel()` closes the connection. If all of it
-has arrived, which can happen before you have read it, the connection is already back in the pool,
-and what you hadn't read is discarded.
-* *Failed*, because the server or the network closed the connection, or a TLS or protocol error
-ended it: the connection is closed.
-* *Cut off by the idle timeout* (see "Transport options"): the connection is closed, and the stream
-fails with an `S3ClientException`.
+* *Cancelled*: if the stream hasn't taken its end, `cancel()` closes the connection, even once the
+server has sent the whole body. If it has, which can happen before you have read it, the
+connection is already back in the pool, and what you hadn't read is discarded.
+* *Failed*, because the server or the network closed the connection before the client had received
+all of the response, or a TLS or protocol error ended it: the connection is closed, and what you
+hadn't read is discarded. A stream whose connection the server closes fails at once, even while
+paused.
+* *Cut off by the idle timeout* before the client had received all of the response (see "Transport
+options"): the connection is closed, and the stream fails with an `S3ClientException`, at once,
+even while paused.
+* *Not failed by a closed connection* (since Vert.x 5.2.5): once the client has received all of the
+response, a connection that the server or the idle timeout closes fails nothing, even if you
+haven't read the stream yet. The stream keeps what was received, and ends once you have read it.
+A request waiting for a connection then can fail (see the known issue below).
 * *Failed by closing the client*, undeploying the verticle that created it or closing its `Vertx`
-(see "Closing"): if the response is still arriving, the connection is closed; if all of it has
-arrived, the connection is already back in the pool.
+(see "Closing"): if the stream hasn't taken its end, the connection is closed; if it has, the
+connection is already back in the pool, or closed if the server or the idle timeout closed it.
 * *A rejected `206`* (see "Relaying ranges to HTTP clients"): `getObjectStream` fails with an
 `S3ClientException`, and the response is cancelled, as above.
+
+Known issue (Vert.x 5.2.5): when the server or the idle timeout closes the connection of a paused
+stream that hasn't taken its end, once the client has received all of the response, Vert.x hands
+the stream the rest of it and puts the connection back in the pool as it closes. A request waiting
+for a connection, with none free in the pool, can get it: the request fails with an
+`S3ClientException`, "S3 request failed: Connection was closed", without having been sent. Its
+`isOutcomeUnknown()` is then `false`, and you can repeat it; in a rare interleaving inside Vert.x,
+the client can't tell that the request wasn't sent and reports `true`, the safe answer: resolve it
+as any unknown outcome (see "Errors"). The stream itself ends normally once you have read it.
 
 An error response, such as a `404` or a `416`, fails `getObjectStream` once the client has read its
 error document, and its connection goes back to the pool; an error document over 4 MiB is cut off
@@ -739,17 +759,19 @@ An `S3ClientException` tells whether the change an operation asked for may have 
 `isOutcomeUnknown()` is `true` only when a request that could change what is stored was sent and
 its result wasn't read (the connection failed, an idle timeout expired or the client was closed
 before the response came, or the response was unreadable). A request counts as sent once its whole
-body has been handed to the transport: a body held in a buffer at once, whatever part of it went
-out before the failure; one streamed from a stream or a file once its last bytes were written. Such
-requests are sent by `putObject` and `putFile` (their PutObject or CompleteMultipartUpload),
+body has been handed to the transport: a body held in a buffer at once; one streamed from a stream
+or a file once its last bytes were written. It no longer counts as sent once the transport reports
+that it failed to write the request whole. Such requests are sent by `putObject` and `putFile`
+(their PutObject or CompleteMultipartUpload),
 `copyObject`, `deleteObject`, `createBucket`, `deleteBucket`, `createMultipartUpload`,
 `completeMultipartUpload` and `abortMultipartUpload`. It is `false` when nothing was stored: an
 argument check failed, or the client was closed before the operation started; the failure came
 before such a request was sent, which for a streamed body means before its last bytes were written,
-short of its `Content-Length`, so that a server can't store it; the operation only reads (the get,
-head and list operations); or an upload from a stream or a file failed before its PutObject or
-CompleteMultipartUpload was sent, and its multipart upload, if any, was aborted. An abort that
-failed is attached to the exception as suppressed.
+or the transport reported that it failed to write the request whole: either way the server never
+got the whole request (one with a body was short of its `Content-Length`), so that it can't act on
+it; the operation only reads (the get, head and list operations); or an upload from a stream or a
+file failed before its PutObject or CompleteMultipartUpload was sent, and its multipart upload, if
+any, was aborted. An abort that failed is attached to the exception as suppressed.
 
 An `S3ServiceException` doesn't always mean that nothing changed: a `502`, `503` or `504` without
 an S3 error code may come from a proxy or load balancer while the request goes on. After a request
@@ -825,17 +847,17 @@ that has already completed, and none throws: an operation's `Future` has failed 
 "The S3 client is closed", and `close()`'s has succeeded. The same holds for the client's object
 streams, which the close has failed: none of their methods throws, `cancel()`'s `Future` has
 succeeded, and those of `collect`, `pipeTo` and a pipe's `to` have failed. Known issue (Vert.x
-5.2.4): with a default `Vertx`, such a `Future` is bound to an event-loop context of the closed
-`Vertx`, which runs nothing: adding a listener to it throws `RejectedExecutionException`, and its
-listeners never run. That holds for every `Future` bound to an event-loop context of a closed
+5.2.4 and 5.2.5): with a default `Vertx`, such a `Future` is bound to an event-loop context of the
+closed `Vertx`, which runs nothing: adding a listener to it throws `RejectedExecutionException`, and
+its listeners never run. That holds for every `Future` bound to an event-loop context of a closed
 `Vertx`, the client's included, and a failure an object stream kept for its next exception handler
 is never delivered there.
 
 Set an idle timeout in production: it's what bounds a request whose server or network goes silent
-(see "Transport options"). Known issue (Vert.x 5.2.3 and 5.2.4): an upload that fails, or that
-closing cuts off, while the server or the network has stopped taking its data leaves its
-connection open until an idle timeout or the server closes it, and closing the client,
-undeploying its verticle or closing Vert.x waits for that.
+(see "Transport options"). Known issue (Vert.x 5.2.4 and 5.2.5): an upload that fails while the
+server or the network has stopped taking its data leaves its connection open until the data is
+written, an idle timeout or the server closes it, or the client is closed, as Vert.x writes out
+what is queued for a connection before it closes it.
 
 [source,$lang]
 ----

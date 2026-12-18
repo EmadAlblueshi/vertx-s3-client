@@ -49,8 +49,9 @@ import io.vertx.core.streams.WriteStream;
  * event loop.
  * <p>
  * Its client tracks it until its terminal event, and fails it when it closes
- * ({@link #closeByClient}): also once the whole body has arrived, when its connection is back in
- * the pool and no connection failure can reach it any more.
+ * ({@link #closeByClient}): also once it has taken its end, when its connection is back in the
+ * pool and no connection failure can reach it any more. A paused stream that hasn't taken its end
+ * keeps its connection until it is read or cancelled.
  * <p>
  * Once the stream has ended, failed or been cancelled, its methods schedule nothing and leave the
  * response alone: {@code pause}, {@code resume} and {@code fetch} do nothing, and

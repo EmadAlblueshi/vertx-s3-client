@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -43,6 +44,8 @@ import io.github.emadalblueshi.vertx.s3.S3ClientOptions;
 import io.github.emadalblueshi.vertx.s3.S3Credentials;
 import io.github.emadalblueshi.vertx.s3.S3PutObjectOptions;
 import io.github.emadalblueshi.vertx.s3.S3ServiceException;
+import io.github.emadalblueshi.vertx.s3.context.CallerContext;
+import io.github.emadalblueshi.vertx.s3.context.CallerKind;
 import io.vertx.core.Context;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
@@ -56,20 +59,12 @@ import io.vertx.core.VertxOptions;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.file.AsyncFile;
 import io.vertx.core.file.OpenOptions;
-import io.vertx.core.http.HttpClientConfig;
 import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.HttpServerRequest;
 import io.vertx.core.metrics.MetricsOptions;
-import io.vertx.core.net.SocketAddress;
-import io.vertx.core.spi.VertxMetricsFactory;
-import io.vertx.core.spi.metrics.ClientMetrics;
-import io.vertx.core.spi.metrics.HttpClientMetrics;
-import io.vertx.core.spi.metrics.VertxMetrics;
-import io.vertx.core.spi.observability.HttpRequest;
-import io.vertx.core.spi.observability.HttpResponse;
 import io.vertx.core.streams.WriteStream;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -225,6 +220,61 @@ class StreamingUploadStubTest {
     Future<String> upload = upload(client(), source, null, 4);
     source.emit("abcdefgh").compose(v -> source.end());
     upload.onComplete(testContext.succeeding(etag -> testContext.verify(() -> {
+      assertEquals(List.of("POST /bucket/k?uploads= ", "PUT /bucket/k?partNumber=1&uploadId=up-1 abcd",
+        "PUT /bucket/k?partNumber=2&uploadId=up-1 efgh", "POST /bucket/k?uploadId=up-1 "), descriptionsWithoutBodies(3));
+      testContext.completeNow();
+    })));
+  }
+
+  /**
+   * An empty buffer brings no byte: one after the first 8 MiB, a whole part, ships nothing, so a
+   * stream of exactly 8 MiB is still one PutObject, through the public method and its part size.
+   */
+  @Test
+  void anEightMebibyteStreamFollowedByAnEmptyBufferIsOnePutObject(VertxTestContext testContext) {
+    int size = S3ClientImpl.STREAM_PART_SIZE;
+    int chunkSize = 1024 * 1024;
+    Buffer data = Buffer.buffer(random(size));
+    ScriptedReadStream source = source();
+    Future<String> upload = client().putObject("bucket", "k", source);
+    Future<Void> emitted = Future.succeededFuture();
+    for (int start = 0; start < size; start += chunkSize) {
+      Buffer chunk = data.slice(start, start + chunkSize);
+      emitted = emitted.compose(v -> source.emit(chunk));
+    }
+    emitted.compose(v -> source.emit(Buffer.buffer())).compose(v -> source.end());
+    upload.onComplete(testContext.succeeding(etag -> testContext.verify(() -> {
+      assertEquals("\"etag-single\"", etag);
+      assertEquals(List.of("PUT /bucket/k "), descriptionsWithoutBodies(0));
+      Captured put = requests.get(0);
+      assertEquals(Integer.toString(size), put.headers.get("Content-Length"));
+      String sha256 = HashUtil.sha256Hex(data.getBytes());
+      assertEquals(sha256, put.headers.get("x-amz-content-sha256"), "the signed hash, of the 8 MiB alone");
+      assertEquals(sha256, HashUtil.sha256Hex(put.body.getBytes()), "the body, the 8 MiB alone");
+      testContext.completeNow();
+    })));
+  }
+
+  /**
+   * Empty buffers bring no bytes, wherever they come: first, within a part, after a chunk split
+   * across two parts, and after a full part just before the end. The parts are those of the same
+   * bytes without them, and no part is empty.
+   */
+  @Test
+  void emptyBuffersBetweenChunksChangeNothing(VertxTestContext testContext) {
+    ScriptedReadStream source = source();
+    Future<String> upload = upload(client(), source, null, 4);
+    source.emit("")
+      .compose(v -> source.emit("abc"))
+      .compose(v -> source.emit(""))
+      .compose(v -> source.emit("de"))
+      .compose(v -> source.emit(""))
+      .compose(v -> source.emit(""))
+      .compose(v -> source.emit("fgh"))
+      .compose(v -> source.emit(""))
+      .compose(v -> source.end());
+    upload.onComplete(testContext.succeeding(etag -> testContext.verify(() -> {
+      assertEquals("\"etag-final\"", etag);
       assertEquals(List.of("POST /bucket/k?uploads= ", "PUT /bucket/k?partNumber=1&uploadId=up-1 abcd",
         "PUT /bucket/k?partNumber=2&uploadId=up-1 efgh", "POST /bucket/k?uploadId=up-1 "), descriptionsWithoutBodies(3));
       testContext.completeNow();
@@ -1061,12 +1111,10 @@ class StreamingUploadStubTest {
    * The socket buffers are fixed, so the client's socket, the server's socket and the paused server
    * hold less than {@link #STALL_HELD} together, and the file is read in chunks of
    * {@link #STALL_CHUNK}, more than that: from the first chunk on, bytes stay queued in the client,
-   * whatever the timing. Closing the client resets the request, and Vert.x closes the connection of
-   * a request reset with bytes queued only once they are written, which never happens here: the
-   * client's idle timeout closes it, and {@code close()} completes then (Vert.x issue #6614, a
-   * known issue, see "Known issues" in {@code docs/REVAMP_PLAN.md}). The idle timeout may also fire
-   * before the client is closed, even before the file pauses: the test waits for the file to pause
-   * or be closed, and every check holds in either order.
+   * whatever the timing. Closing the client resets the request, whose queued bytes are never
+   * written here, and closes its connection: {@code close()} completes, with no idle timeout set
+   * (Vert.x issue #6614, fixed in Vert.x 5.2.5; with 5.2.4, the connection stayed open, and closing
+   * waited for it, until an idle timeout or the server closed it).
    */
   @Test
   void aStalledServerPausesTheFileInsteadOfBuffering(VertxTestContext testContext) {
@@ -1093,11 +1141,10 @@ class StreamingUploadStubTest {
   /**
    * Closing the client during an upload stuck on a server that stopped reading completes and
    * releases the upload's connection, counted through Vert.x's metrics SPI, and its file handles.
-   * Same server, buffers, chunks and idle timeout as
-   * {@link #aStalledServerPausesTheFileInsteadOfBuffering}, and the same two orders: the idle
-   * timeout closes the connection while {@code close()} waits for it, or before. Vert.x reports a
-   * closed connection to the metrics once Netty reports its channel inactive, which can be after
-   * {@code close()} has completed, so the test waits for the report. The metered {@code Vertx} is
+   * Same server, buffers and chunks as {@link #aStalledServerPausesTheFileInsteadOfBuffering}, and
+   * no idle timeout: closing the client closes the connection. Vert.x reports a closed connection
+   * to the metrics once Netty reports its channel inactive, which can be after {@code close()} has
+   * completed, so the test waits for the report. The metered {@code Vertx} is
    * closed last, and its close Future is listened to directly: it completes on a thread of its own,
    * after the instance's contexts are gone.
    */
@@ -1133,6 +1180,63 @@ class StreamingUploadStubTest {
       }));
   }
 
+  /**
+   * Closing the client while a file's single PutObject is stuck on a server that stopped reading
+   * leaves the outcome known, on every kind of caller: its whole body had been handed to the
+   * transport when the close started, but the reset fails the write that completed it before it
+   * fails the request, so the server never got the body whole. The outcome is decided when the PUT
+   * settles, as for every request. The server, buffers and chunks of
+   * {@link #aStalledServerPausesTheFileInsteadOfBuffering}, with an 8 MiB file: its first chunk
+   * fills the sockets, and the other seven, fewer than the 16 messages after which Vert.x reports
+   * its write queue full, stay queued in the client, so the file is never paused, and the close
+   * comes once the PUT's send handle has delivered every byte, whatever the timing.
+   */
+  @Test
+  void closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnownOnAnEventLoop(VertxTestContext testContext) {
+    closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnown(CallerKind.EVENT_LOOP, testContext);
+  }
+
+  @Test
+  void closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnownOnAWorker(VertxTestContext testContext) {
+    closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnown(CallerKind.WORKER, testContext);
+  }
+
+  @Test
+  @Tag("virtual-threads")
+  void closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnownOnAVirtualThread(VertxTestContext testContext) {
+    closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnown(CallerKind.VIRTUAL_THREAD, testContext);
+  }
+
+  @Test
+  void closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnownOnANonVertxThread(VertxTestContext testContext) {
+    closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnown(CallerKind.NON_VERTX_THREAD, testContext);
+  }
+
+  private void closingTheClientWhileASinglePutBodyIsStuckLeavesTheOutcomeKnown(CallerKind kind,
+                                                                               VertxTestContext testContext) {
+    int size = 8 * 1024 * 1024;
+    RecordingOpener opener = new RecordingOpener(vertx, STALL_CHUNK, size);
+    stalledServer(vertx)
+      .compose(server -> tempFile(new byte[size])
+        .compose(path -> CallerContext.deploy(vertx, kind).compose(caller -> {
+          S3ClientImpl client = stalledClient(vertx, server.actualPort());
+          Future<String> upload = caller.assertCompletesOnCallerContext(
+            context -> client.putFile("bucket", "k", path, null, size, 2, opener));
+          return opener.handedOver.future()
+            .compose(v -> client.close())
+            .compose(v -> upload.transform(ar -> Future.<Void>succeededFuture()))
+            .onSuccess(v -> testContext.verify(() -> {
+              S3ClientException failure = assertInstanceOf(S3ClientException.class, upload.cause());
+              assertEquals("The S3 client was closed during the upload", failure.getMessage());
+              assertFalse(failure.isOutcomeUnknown(), "the write that completed the body failed first");
+              assertEquals(opener.opened.get(), opener.closed.get(), "file handles closed");
+            }))
+            .eventually(caller::undeploy);
+        }))
+        .eventually(() -> server.close()))
+      .onComplete(testContext.succeedingThenComplete());
+  }
+
   /** The client's socket send buffer in the stalled-server tests. */
   private static final int STALL_CLIENT_BUFFER = 64 * 1024;
   /** The server's socket receive buffer in the stalled-server tests, also the most it reads at a time. */
@@ -1147,11 +1251,6 @@ class StreamingUploadStubTest {
   private static final int STALL_HELD = 512 * 1024;
   /** File chunk size for the stalled-server tests: more than {@link #STALL_HELD}. */
   private static final int STALL_CHUNK = 1024 * 1024;
-  /**
-   * The client's idle timeout in the stalled-server tests, in seconds: it closes the connection of
-   * a request reset with bytes queued, which Vert.x doesn't close otherwise (Vert.x issue #6614).
-   */
-  private static final int STALL_IDLE_TIMEOUT_SECONDS = 1;
 
   /**
    * An HTTP server that pauses every request, with a fixed receive buffer: it stops reading once a
@@ -1166,45 +1265,7 @@ class StreamingUploadStubTest {
     return (S3ClientImpl) S3Client.create(vertx, new S3ClientOptions()
       .setEndpoint("http://localhost:" + port).setRegion("test-west-1")
       .setCredentials(new S3Credentials("AKIDEXAMPLE", "secret"))
-      .setHttpClientOptions(new HttpClientOptions().setSendBufferSize(STALL_CLIENT_BUFFER)
-        .setIdleTimeout(STALL_IDLE_TIMEOUT_SECONDS).setIdleTimeoutUnit(TimeUnit.SECONDS)));
-  }
-
-  /** Counts the HTTP client connections opened and still open, through Vert.x's metrics SPI. */
-  private static final class ConnectionCount implements VertxMetricsFactory {
-    final AtomicInteger opened = new AtomicInteger();
-    final AtomicInteger open = new AtomicInteger();
-    /** Completed once no connection is open any more, after one was. */
-    final Promise<Void> allClosed = Promise.promise();
-
-    @Override
-    public VertxMetrics metrics(VertxOptions options) {
-      return new VertxMetrics() {
-        @Override
-        public HttpClientMetrics<?, ?> createHttpClientMetrics(HttpClientConfig config) {
-          return new HttpClientMetrics<Object, Object>() {
-            @Override
-            public ClientMetrics<Object, HttpRequest, HttpResponse> createEndpointMetrics(SocketAddress remoteAddress,
-                                                                                         int maxPoolSize) {
-              return new ClientMetrics<Object, HttpRequest, HttpResponse>() {
-                @Override
-                public void connected() {
-                  opened.incrementAndGet();
-                  open.incrementAndGet();
-                }
-
-                @Override
-                public void disconnected() {
-                  if (open.decrementAndGet() == 0) {
-                    allClosed.tryComplete();
-                  }
-                }
-              };
-            }
-          };
-        }
-      };
-    }
+      .setHttpClientOptions(new HttpClientOptions().setSendBufferSize(STALL_CLIENT_BUFFER)));
   }
 
   @Test
@@ -1506,18 +1567,31 @@ class StreamingUploadStubTest {
     final Promise<Void> stopped = Promise.promise();
     /** The bytes that handle had read when it stopped, or {@code -1}. */
     final AtomicLong readWhenStopped = new AtomicLong(-1);
+    /**
+     * Completed once a handle the upload paused has delivered {@code range} bytes, after its
+     * handler took the last of them: the transport then has that whole range. Never with a
+     * {@code range} of {@code 0}.
+     */
+    final Promise<Void> handedOver = Promise.promise();
     /** The Vert.x instance that opens the handles. */
     private final Vertx files;
     /** The read buffer size of every handle, or {@code 0} for Vert.x's default. */
     private final int readBufferSize;
+    /** The bytes after which a handle the upload paused completes {@link #handedOver}, or {@code 0}. */
+    private final long range;
 
     RecordingOpener() {
       this(vertx, 0);
     }
 
     RecordingOpener(Vertx files, int readBufferSize) {
+      this(files, readBufferSize, 0);
+    }
+
+    RecordingOpener(Vertx files, int readBufferSize, long range) {
       this.files = files;
       this.readBufferSize = readBufferSize;
+      this.range = range;
     }
 
     @Override
@@ -1544,6 +1618,9 @@ class StreamingUploadStubTest {
                 actual = new Object[] {(Handler<Buffer>) chunk -> {
                   read.addAndGet(chunk.length());
                   handler.handle(chunk);
+                  if (range > 0 && paused.get() && read.get() == range) {
+                    handedOver.tryComplete();
+                  }
                 }};
               } else if (method.getName().equals("pause")) {
                 paused.set(true);
@@ -1713,6 +1790,13 @@ class StreamingUploadStubTest {
       }
       return out;
     }
+  }
+
+  /** {@code size} random bytes, the same for the same size. */
+  private static byte[] random(int size) {
+    byte[] data = new byte[size];
+    new Random(size).nextBytes(data);
+    return data;
   }
 
   private List<Captured> partRequests() {

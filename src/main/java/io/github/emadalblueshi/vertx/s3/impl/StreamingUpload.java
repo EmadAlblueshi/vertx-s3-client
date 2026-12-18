@@ -26,9 +26,10 @@ import io.vertx.core.streams.ReadStream;
  *   tiny chunks, and the part is sent as a streamed body with its exact {@code Content-Length},
  *   each chunk dropped once written. A source must not change a buffer after emitting it.</li>
  *   <li>A full part is shipped only when the next byte (or the end) arrives, so the last part is
- *   never empty. One part uploads while the next one fills; when that one is full too, the source
- *   is paused until the upload finishes. At most two parts (plus the chunks that arrive after the
- *   pause) are held.</li>
+ *   never empty, and a stream that ends within the first part is one PutObject. An empty buffer
+ *   is ignored: it brings no byte, so it never ships a part. One part uploads while the next one
+ *   fills; when that one is full too, the source is paused until the upload finishes. At most two
+ *   parts (plus the chunks that arrive after the pause) are held.</li>
  *   <li>Over plain HTTP each part is hashed incrementally as its chunks arrive; over HTTPS nothing
  *   is hashed ({@code UNSIGNED-PAYLOAD}).</li>
  *   <li>On any failure (source, part, completion, the part limit, or the client closing) the
@@ -142,7 +143,8 @@ final class StreamingUpload implements ActiveUpload {
   }
 
   private void onChunk(Buffer chunk) {
-    if (failure != null || finishing || ended) {
+    // An empty buffer is ignored: it isn't a next byte, so it never ships a full part
+    if (chunk.length() == 0 || failure != null || finishing || ended) {
       return;
     }
     backlog.add(chunk);

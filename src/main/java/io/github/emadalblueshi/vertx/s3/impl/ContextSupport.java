@@ -60,7 +60,7 @@ final class ContextSupport {
   /**
    * Registers a resource that is shut down when its owner closes: the current context's close
    * future inside a verticle (undeploy), otherwise the {@code Vertx} instance's (close). This is
-   * how Vert.x 5.2.4 registers its own {@code HttpClient}. Once the owner's close has started, the
+   * how Vert.x 5.2.5 registers its own {@code HttpClient}. Once the owner's close has started, the
    * close future refuses the registration, atomically.
    *
    * @param shutdown shuts the resource down; called at most once through the registration, by the
@@ -73,7 +73,7 @@ final class ContextSupport {
    */
   static Registration registerResource(Vertx vertx, Supplier<Future<Void>> shutdown) {
     Objects.requireNonNull(shutdown, "shutdown");
-    // The close future registerResource uses (Vert.x 5.2.4): the current context's when the Vertx
+    // The close future registerResource uses (Vert.x 5.2.5): the current context's when the Vertx
     // owns it, which getOrCreateContext() returns, otherwise the Vertx's, which a new context has
     CloseFuture owner = ((ContextInternal) vertx.getOrCreateContext()).closeFuture();
     io.vertx.core.internal.Closeable resource = timeout -> shutdown.get();

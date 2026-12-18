@@ -37,10 +37,12 @@ import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.core.VertxOptions;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerRequest;
+import io.vertx.core.metrics.MetricsOptions;
 import io.vertx.core.streams.WriteStream;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -59,11 +61,20 @@ import io.vertx.junit5.VertxTestContext;
  *   which a {@code headBucket} gets only once a stream's body has arrived in full and its
  *   connection is back in the pool. No connection failure can reach such a stream: without the
  *   client's own failure, it would wait forever, and so would its pipe.</li>
+ *   <li>Arrived, then closed: the stub sends the whole body, 20 bytes, then closes the connection.
+ *   The client's maximum chunk size is 1 byte, so each byte is a message of its own: the paused
+ *   stream takes 16, and its connection holds the other 4 and the end when the stub closes it.
+ *   Vert.x then hands them to the stream (Vert.x issue #6660, fixed in Vert.x 5.2.5), and nothing
+ *   fails it: without the client's own failure, it would wait to be read, and so would its pipe.
+ *   The test goes on once Vert.x has reported the connection closed, through its metrics SPI
+ *   ({@link ConnectionCount}). With Vert.x 5.2.4, the stub's close failed the stream (checked
+ *   2026-12-17).</li>
  * </ul>
  * A client created inside a verticle is closed by that verticle's undeploy: for a non-Vert.x
- * caller, an event-loop verticle creates it. A {@code Vertx} that closes is one of the test's own;
- * the checks run when the path's Future completes, with nothing more to wait for, and add no
- * listener to a Future of a closed {@code Vertx}.
+ * caller, an event-loop verticle creates it. Each test's client runs on a {@code Vertx} of the
+ * test's own, which counts the client's connections; the checks run when the path's Future
+ * completes, with nothing more to wait for, and add no listener to a Future of a closed
+ * {@code Vertx}.
  */
 @ExtendWith(NettyLeakCheck.class)
 @ExtendWith(VertxExtension.class)
@@ -75,10 +86,9 @@ class ObjectStreamShutdownStubTest {
   /** The three shutdown paths. */
   enum ShutdownPath { CLOSE, UNDEPLOY, VERTX_CLOSE }
 
-  /** How much of a stream's body has arrived when its client closes. */
-  enum Body { ARRIVING, ARRIVED }
+  /** How much of a stream's body has arrived when its client closes, and on what connection. */
+  enum Body { ARRIVING, ARRIVED, ARRIVED_THEN_CLOSED }
 
-  private Vertx vertx;
   private HttpServer stub;
   private volatile Body body;
   /** One per connection the stub accepts, completed when it closes. */
@@ -86,7 +96,6 @@ class ObjectStreamShutdownStubTest {
 
   @BeforeAll
   void startStub(Vertx vertx, VertxTestContext testContext) {
-    this.vertx = vertx;
     vertx.createHttpServer()
       .connectionHandler(connection -> {
         Promise<Void> closed = Promise.promise();
@@ -112,6 +121,8 @@ class ObjectStreamShutdownStubTest {
       request.response().end();
     } else if (body == Body.ARRIVED) {
       request.response().end(Buffer.buffer(new byte[16 * 1024]));
+    } else if (body == Body.ARRIVED_THEN_CLOSED) {
+      request.response().end(Buffer.buffer(new byte[20])).onComplete(ended -> request.connection().close());
     } else {
       request.response().putHeader("Content-Length", "1000000").write(Buffer.buffer(new byte[1024]));
     }
@@ -162,8 +173,9 @@ class ObjectStreamShutdownStubTest {
   private void failsOpenStreamsOnce(CallerKind kind, ShutdownPath path, Body body, VertxTestContext testContext) {
     this.body = body;
     connections.clear();
-    Vertx owner = path == ShutdownPath.VERTX_CLOSE ? Vertx.vertx() : vertx;
     Setup setup = new Setup();
+    Vertx owner = Vertx.builder().with(new VertxOptions().setMetricsOptions(new MetricsOptions().setEnabled(true)))
+      .withMetrics(setup.clientConnections).build();
     Future.succeededFuture()
       .compose(v -> CallerContext.deploy(owner, kind))
       .compose(caller -> {
@@ -182,33 +194,46 @@ class ObjectStreamShutdownStubTest {
       })
       .compose(paused -> {
         setup.paused = new Watched(paused);
-        return arrived(setup);
+        return arrived(setup, 1);
       })
       .compose(v -> as(setup.caller.context(), () -> setup.client.getObjectStream("bucket", "piped")))
-      .compose(piped -> arrived(setup).compose(v -> as(setup.caller.context(), () -> {
+      .compose(piped -> arrived(setup, 2).compose(v -> as(setup.caller.context(), () -> {
         setup.piped = piped.pipeTo(setup.sink);
-        return setup.sink.firstWrite.future();
+        // The first write, or a pipe that failed before it, which the checks then report
+        Promise<Void> started = Promise.promise();
+        setup.sink.firstWrite.future().onComplete(started);
+        setup.piped.onComplete(ar -> started.tryComplete());
+        return started.future();
       })))
       .onComplete(testContext.succeeding(v -> shutDown(path, setup, owner)
         .onComplete(testContext.succeeding(done -> {
           testContext.verify(() -> setup.assertFailedOnce(kind));
           Future.all(connections.stream().map(Promise::future).collect(Collectors.toList()))
-            .compose(closed -> path == ShutdownPath.CLOSE ? setup.caller.undeploy() : Future.succeededFuture())
+            .compose(closed -> path == ShutdownPath.VERTX_CLOSE ? Future.<Void>succeededFuture() : as(null, owner::close))
             .onComplete(testContext.succeeding(closed -> testContext.verify(() -> {
               assertEquals(body == Body.ARRIVED ? 1 : 2, connections.size(),
-                "connections: one per stream still arriving, or the one pooled connection");
+                "connections: one per stream, or for bodies that arrived on an open connection, the pooled one");
               testContext.completeNow();
             })));
         }))));
   }
 
   /**
-   * Once a stream's whole body has arrived, its connection is back in the pool, the only one:
-   * {@code headBucket} gets it only then.
+   * Waits for the whole body of the {@code streams} streams opened so far, where the test needs it.
+   * Arrived: a stream's connection is back in the pool, the only one, once it has taken its end,
+   * which a body this small does at once, paused or not, and {@code headBucket} gets it only then.
+   * Arrived, then closed: once Vert.x has reported the connection of every stream closed, it has
+   * handed each stream the rest of its body.
    */
-  private static Future<Void> arrived(Setup setup) {
-    return Body.ARRIVED == setup.body() ? as(setup.caller.context(), () -> setup.client.headBucket("bucket"))
-      : Future.succeededFuture();
+  private static Future<Void> arrived(Setup setup, int streams) {
+    switch (setup.body()) {
+      case ARRIVED:
+        return as(setup.caller.context(), () -> setup.client.headBucket("bucket"));
+      case ARRIVED_THEN_CLOSED:
+        return setup.clientConnections.closed(streams);
+      default:
+        return Future.succeededFuture();
+    }
   }
 
   /**
@@ -254,12 +279,17 @@ class ObjectStreamShutdownStubTest {
       .setRegion("test-west-1")
       .setCredentials(new S3Credentials("access", "secret"));
     // Arrived: one connection, which headBucket gets back only once a body has arrived in full
-    options.getPoolOptions().setHttp1MaxSize(body == Body.ARRIVED ? 1 : 2);
+    options.getPoolOptions().setHttp1MaxSize(body == Body.ARRIVING ? 2 : 1);
+    if (body == Body.ARRIVED_THEN_CLOSED) {
+      // Each byte a message of its own, so that the connection holds the last ones when it closes
+      options.getHttpClientOptions().setMaxChunkSize(1);
+    }
     return options;
   }
 
   /** What a test opened, and what its streams saw. */
   private final class Setup {
+    final ConnectionCount clientConnections = new ConnectionCount();
     CallerContext caller;
     CallerContext creator;
     S3Client client;

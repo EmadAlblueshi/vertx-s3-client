@@ -29,9 +29,9 @@ final class S3Request {
   final String payloadHash;
   /**
    * Whether the outcome is unknown when this request was sent (its whole body handed to the
-   * transport) and its result wasn't read: {@code true} for a request that could change stored
-   * state (PUT, POST, DELETE), {@code false} for a read (GET, HEAD) and for a request
-   * {@linkplain #inUpload() of an upload's own}.
+   * transport, which hasn't failed to write it) and its result wasn't read: {@code true} for a
+   * request that could change stored state (PUT, POST, DELETE), {@code false} for a read (GET,
+   * HEAD) and for a request {@linkplain #inUpload() of an upload's own}.
    */
   final boolean unknownIfUnread;
 

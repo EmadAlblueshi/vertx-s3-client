@@ -31,9 +31,10 @@ import io.vertx.core.http.HttpHeaders;
  *   <li>On any failure, and when the client closes, the requests in flight are reset, and once
  *   they have settled the multipart upload is aborted; the result fails with the original cause (a
  *   failed abort attached as suppressed). Every handle is closed when its range is done.</li>
- *   <li>The single PutObject reports its own outcome: once its whole body has been handed to the
- *   transport, a reset by a closed client or a failed file leaves the outcome unknown, as a lost
- *   connection does; before that, the PUT can't be stored, and the outcome is known.</li>
+ *   <li>The single PutObject reports its own outcome, decided when it settles by the rule of every
+ *   request: unknown only if its whole body was handed to the transport and the transport didn't
+ *   report failing to write it, as for a lost connection; otherwise the PUT can't be stored, and
+ *   the outcome is known. That holds for a reset by a closed client or a failed file too.</li>
  * </ul>
  * All state is only touched on the caller's context, where the file handles are opened too.
  */
@@ -96,13 +97,16 @@ final class FileUpload implements ActiveUpload {
 
   @Override
   public Future<Void> abortOnClose() {
-    caller.execute(() -> {
-      String message = "The S3 client was closed during the upload";
-      // Unknown only once the PUT's whole body was handed over: one reset before can't be stored
-      fail(singlePutSent() ? S3ClientException.outcomeUnknown(message, null)
-        : S3ClientException.outcomeKnown(message, null));
-    });
+    // Known: a multipart upload is aborted, and the single PUT's outcome is decided once it settles
+    caller.execute(() -> fail(closedDuringUpload(false)));
     return result.future().transform(ar -> caller.succeeded(null));
+  }
+
+  /** The failure of an upload the client's close cut off. */
+  private static S3ClientException closedDuringUpload(boolean outcomeUnknown) {
+    String message = "The S3 client was closed during the upload";
+    return outcomeUnknown ? S3ClientException.outcomeUnknown(message, null)
+      : S3ClientException.outcomeKnown(message, null);
   }
 
   /**
@@ -116,9 +120,25 @@ final class FileUpload implements ActiveUpload {
       : S3ClientException.outcomeKnown(message, cause);
   }
 
-  /** Whether the single PutObject was sent: its whole body was handed to the transport. */
+  /**
+   * Whether the single PutObject was sent: its whole body was handed to the transport, which hasn't
+   * failed to write it.
+   */
   private boolean singlePutSent() {
     return singlePut != null && singlePut.sent();
+  }
+
+  /**
+   * The single PutObject's failure, decided now that it has settled, by the rule of every request:
+   * a write failure the transport reported before the PUT's own counts. The close resets the PUT
+   * with the close's failure (not an empty file's PUT, which isn't reset), and only a failed file
+   * isn't an S3Exception.
+   */
+  private Throwable singlePutFailure(Throwable cause) {
+    if (cause == failure) {
+      return closedDuringUpload(singlePutSent());
+    }
+    return cause instanceof S3Exception ? cause : readFailure(filename, cause, singlePutSent());
   }
 
   private void single() {
@@ -133,10 +153,7 @@ final class FileUpload implements ActiveUpload {
       if (ar.succeeded()) {
         result.tryComplete(ar.result());
       } else {
-        // The PUT's own failure, whose outcome only it knows: a close resets it with the close's
-        // failure, but not an empty file's PUT. Only a failed file isn't an S3Exception.
-        Throwable cause = ar.cause();
-        result.tryFail(cause instanceof S3Exception ? cause : readFailure(filename, cause, singlePutSent()));
+        result.tryFail(singlePutFailure(ar.cause()));
       }
     });
   }
