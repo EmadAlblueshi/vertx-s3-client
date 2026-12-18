@@ -349,7 +349,8 @@ for until then, the process would have had 11 MiB to spare. Leave at least 768 M
 heap's maximum and the container's limit, about one and a half times what the soak used above its
 heap, e.g. `-Xmx512m` (or `-XX:MaxRAMPercentage=40`) with a 1.25 GiB limit. Then measure your own
 service's high-water mark under load the same way, and keep a margin above it: your code and data
-come on top. The 8-hour soak test of `1.0.0-RC.3` re-checks these figures before its release.
+come on top. In the 8-hour soak test of `1.0.0-RC.3`, resident memory reached a high-water mark of
+846 MiB, 334 MiB above the heap's maximum: within the 768 MiB this README asks for.
 `-XX:MaxDirectMemorySize` caps only Netty's buffers.
 
 *Connection pool.* A request holds a pooled connection while it runs, an object stream until it is

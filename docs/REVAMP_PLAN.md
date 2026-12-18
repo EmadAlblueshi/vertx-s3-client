@@ -522,14 +522,14 @@ published before these gates pass, and the first published version is `1.0.0-RC.
   stream's failure to the next exception handler"; the release commit adds only the version. The
   8-hour soak ran on the release commit, which was tagged once the soak and the workflows had
   passed (see "Phase 6 — release checklist").
-- `1.0.0-RC.3` brings the Vert.x 5.2.5 bump, the range metadata and
+- `1.0.0-RC.3` was released on 2026-12-18, on Vert.x 5.2.5, adding the range metadata and
   `S3ClientException.isOutcomeUnknown()` (owner decisions, 2026-12-04, 2026-12-11 and 2026-12-17,
   the last for 5.2.5 in place of 5.2.4; see "Release sequence after 1.0.0-RC.1"). Its code and its
   manual are those of the commit "Bump Vert.x to 5.2.5 and record the behavior it changes"; the
   release commit, "Release 1.0.0-RC.3", adds only the version, five items and the Vert.x advisory
   to the README's "What changed in 1.0.0-RC.3" (owner decisions, 2026-12-14 and 2026-12-18) and
-  this plan's records of it. The 8-hour soak runs on the release commit, which is tagged once the
-  soak and the workflows have passed (see "Phase 6 — release checklist").
+  this plan's records of it. The 8-hour soak ran on the release commit, which was tagged once the
+  soak and the workflows had passed (see "Phase 6 — release checklist").
 - Maven orders the versions as intended: `1.0.0-RC.1` < `1.0.0-RC.2` < `1.0.0-RC.10` <
   `1.0.0-SNAPSHOT` < `1.0.0` (checked with Maven 3.10.2's `ComparableVersion`).
 
@@ -584,8 +584,9 @@ decisions, 2026-12-13); gates 7 and 8 keep their numbers.
 `1.0.0-RC.1` met gates 1 to 6 and was released on 2026-12-03 (see "Phase 6 — release checklist").
 Gate 6 rested on a local run of its code: the workflow hadn't run yet. `1.0.0-RC.2` met gates 1 to
 6, gate 6 through the `Ceph RGW` workflow on its release commit; it was tagged on 2026-12-11 and
-published on 2026-12-13. `1.0.0-RC.3` has met gates 6a to 6c: 6b on 2026-12-13, 6a and 6c on
-2026-12-14 (see "Phase 6 — release checklist").
+published on 2026-12-13. `1.0.0-RC.3` met gates 1 to 6, gate 6 through the `Ceph RGW` workflow
+on its release commit, and gates 6a to 6c: 6b on 2026-12-13, 6a and 6c on 2026-12-14. It was
+released on 2026-12-18 (see "Phase 6 — release checklist").
 
 **Gates for `1.0.0`:**
 
@@ -626,9 +627,9 @@ first, verified with `mvn verify`, committed by the owner, decisions recorded he
    release checklist": released on 2026-12-03.
 
 `1.0.0-RC.2`, CopyObject on Vert.x 5.2.3, was tagged on 2026-12-11 and published on 2026-12-13.
-`1.0.0-RC.3` follows with the Vert.x 5.2.5 bump, the range metadata and
-`S3ClientException.isOutcomeUnknown()`, with its own soak (owner decisions, 2026-12-04,
-2026-12-11 and 2026-12-17). `1.0.0` then waits for gates 7 and 8.
+`1.0.0-RC.3`, the range metadata and `S3ClientException.isOutcomeUnknown()` on Vert.x 5.2.5, was
+released on 2026-12-18 (owner decisions, 2026-12-04, 2026-12-11 and 2026-12-17). `1.0.0` then
+waits for gates 7 and 8.
 
 **After 1.0.0-RC.3:**
 - Adopting v3 of the rules, in the order recorded under "The rules for idiomatic Vert.x Java
@@ -1553,6 +1554,8 @@ part uploads. Design decisions (owner, 2026-11-22):
   the commit "Leave inline TLS key material out of S3ClientOptions.toJson()", after `1.0.0-RC.1`.
 - `Ceph RGW` #3 (run 48823191923) passed on 2026-12-11, dispatched on `master` at the commit
   "Release 1.0.0-RC.2" before `v1.0.0-RC.2` was tagged: gate 6 for `1.0.0-RC.2`.
+- `Ceph RGW` #5 (run 50343858873) passed on 2026-12-18, dispatched on `master` at the commit
+  "Release 1.0.0-RC.3" before `v1.0.0-RC.3` was tagged: gate 6 for `1.0.0-RC.3`.
 
 ### Gate 5 — soak (owner decisions, 2026-11-26)
 - **Design**, approved as is:
@@ -1821,6 +1824,47 @@ part uploads. Design decisions (owner, 2026-11-22):
     (`1.0.0-RC.1`: 902 MiB), reached between two samples, in the second that holds the two forced
     full collections of the checkpoint at 5 h 50 min.
   - The recording (1.5 GiB, under the 2 GiB cap) kept the whole run, and surefire wrote no
+    dumpstream: the recording's start-up message is off (see "Java Flight Recording"). The owner
+    archived the report and the recording.
+- **`1.0.0-RC.3`'s gate run: passed** (2026-12-18 08:07 to 16:07 UTC): the owner's 8-hour soak of
+  the commit "Release 1.0.0-RC.3" (the range metadata and `S3ClientException.isOutcomeUnknown()`,
+  on Vert.x 5.2.5), which meets gate 5 for `1.0.0-RC.3`. Its workload adds the range forms and the
+  cancel mid-range of `1.0.0-RC.3`, its bucket lifecycle and its reads through `collect`, `pipeTo`
+  and `pipe().to` (see the workload above).
+  - Vert.x 5.2.5, Netty 4.2.22.Final, Temurin 25.0.5.1+2; Silo `RELEASE.2026-11-12T00-00-00Z`,
+    ready after 5 min 6 s; 20 cores, 125 GiB. The documented command with the recording.
+  - 3,152,432 operations, none with an unexpected outcome, among them 162,243 ranged downloads in
+    the forms `first-`, `-suffix` and a clamped end, 54,393 cancels mid-range, 54,594 bucket
+    lifecycles and 109,093 reads through `collect`, `pipeTo` and `pipe().to`; 46 checkpoints
+    judged after 30 minutes of warm-up, no violation. Every limit held, rechecked from
+    `checkpoints.csv` and `samples.csv`:
+    - live heap 51.1 MiB at the baseline and 51.4 MiB at the end (+0.3 MiB, +0.0 MiB/h), at most
+      0.4 MiB above the baseline at any checkpoint;
+    - Netty direct memory 13.7 MiB at the first seven checkpoints, up in 13 steps of 0.5 to
+      2.6 MiB to 27.1 MiB at the 28th (4 h 40 min), then 27.1 MiB at every checkpoint to the end,
+      the level `1.0.0-RC.1` and `1.0.0-RC.2` held throughout (+13.4 MiB and +1.9 MiB/h over the
+      judged checkpoints, +0.0 MiB/h from the 28th; 13.7 to 53.3 MiB in the samples under load);
+      JVM direct buffers 0.0 MiB, flat;
+    - threads 66 and other open files 167 at every checkpoint;
+    - at most 17 sockets under load and 17 connections at a checkpoint (the pools hold 28);
+    - nothing waiting or in flight at any checkpoint; no `CLOSE_WAIT`, open upload, leftover
+      object in either bucket or leftover temporary bucket; nothing left after closing; no leak
+      report.
+  - Latency: p99 at most 441 ms, and max at most 1,886 ms, for every operation but the streamed
+    download (p50 19 ms, p99 4,194 ms, max 6,065 ms), the slow consumer explained in the
+    baseline. Copies: p50 28 ms, p99 262 ms, max 1,363 ms. Ranged downloads, in all four forms:
+    p50 2.9 to 3.4 ms, p99 28 to 55 ms, max 170 ms; cancels mid-range: p50 9.7 ms, p99 46 ms, max
+    202 ms.
+  - From 2 h 54 min to 2 h 58 min, the machine's CPUs were busy outside the test JVM in bursts,
+    at 92 to 100% for 5 s in all at 2 h 57 min, while the test JVM got 1.5 to 4.4% of them. The
+    run's ten longest GC pauses (31 to 77 ms), its 30 s with the fewest operations and its peak of
+    resident memory fall in those minutes.
+  - Resident memory: 700 MiB at the first checkpoint, 807 MiB at the last. The peak was 849 MiB in
+    the recording's 1-second samples, at 2 h 57 min (828 MiB at the 99th percentile of the
+    per-minute peaks), against 930 and 927 MiB for `1.0.0-RC.2`. The kernel's high-water mark
+    ended at 846 MiB (`1.0.0-RC.2`: 1,013 MiB), 334 MiB above the heap's maximum: within the
+    README's sizing.
+  - The recording (1.7 GiB, under the 2 GiB cap) kept the whole run, and surefire wrote no
     dumpstream: the recording's start-up message is off (see "Java Flight Recording"). The owner
     archived the report and the recording.
 
@@ -2803,7 +2847,7 @@ part uploads. Design decisions (owner, 2026-11-22):
   14. The release commit and its 15-minute validation soak; then the owner's 8-hour soak
       (gate 5), the `Ceph RGW` and `Release dry run` workflows on `master`, and the release note
       (see "Phase 6 — release checklist"). The tag, its push and publishing wait for the
-      owner's explicit go-ahead.
+      owner's explicit go-ahead. Released on 2026-12-18.
 
 ### Known issues (owner decision, 2026-12-04)
 - **A waiting request handed a closing connection fails unsent** (Vert.x 5.2.5 behavior, recorded
@@ -3242,7 +3286,7 @@ the concrete steps.
     decision, 2026-12-13).
   - Step 7 sets the pom back to `1.0.0-SNAPSHOT` in the commit that records this release; the
     README keeps `1.0.0-RC.2`.
-- [ ] Release `1.0.0-RC.3` after the Vert.x 5.2.5 bump, the range metadata and
+- [x] Release `1.0.0-RC.3` after the Vert.x 5.2.5 bump, the range metadata and
   `S3ClientException.isOutcomeUnknown()`, with its own 8-hour soak (gate 5), by steps 2 to 7
   above (see "Release sequence after 1.0.0-RC.1"). Owner decisions, 2026-12-11:
   - The tag, its push and publishing wait for the owner's explicit go-ahead.
@@ -3271,7 +3315,28 @@ the concrete steps.
     item, the advisory GHSA-qrvc-vq54-xxg3, so that the two list the same changes (owner
     decisions, 2026-12-14 and 2026-12-18), and this plan records the release; nothing under `src`
     changes. Its 15-minute validation soak ran on that exact tree before the commit, and the
-    8-hour soak (gate 5) runs on the commit.
+    8-hour soak (gate 5) ran on the commit.
+
+  `1.0.0-RC.3` was released on 2026-12-18:
+  - The 8-hour soak ran on the commit "Release 1.0.0-RC.3" and passed on 2026-12-18 (see "Gate 5 —
+    soak"). `post-rc2` was fast-forwarded into `master` the same day.
+  - Before the tag, all three workflows passed on `master` at that commit:
+    - CI #194 (run 50343710478), on the push: the tests on JDK 11, 17, 21 and 25; the snapshot
+      deploy job skipped its Maven deploy, the version not being a snapshot.
+    - `Ceph RGW` #5 (run 50343858873), dispatched: gate 6.
+    - `Release dry run` #3 (run 50343865848), dispatched: it signed and bundled `1.0.0-RC.3`
+      without uploading it, and verified every staged signature.
+  - The tag `v1.0.0-RC.3` is on the commit "Release 1.0.0-RC.3". CI #195 (run 50344755216), on
+    the tag, passed: the tests, the tag check against the pom's version, and the release job,
+    which signed, uploaded to the Central Portal and waited for validation. The owner published
+    the deployment, 6059c824-d6bb-42e8-9d8e-2c593a0e6023, in the Central Portal the same day.
+  - Maven Central serves it: the POM answers 200, Central's `maven-metadata.xml` gives
+    `1.0.0-RC.3` as `latest` and `release` (`lastUpdated` 20261218171246), and
+    `mvn dependency:get` resolved it into an empty local repository. The release counts as done
+    (step 5).
+  - The GitHub release, a pre-release with the release note, was published the same day.
+  - Step 7 sets the pom back to `1.0.0-SNAPSHOT` in the commit that records this release; the
+    README keeps `1.0.0-RC.3`.
 - [ ] Publish the generated manual (e.g. GitHub Pages, from `mvn -DskipTests package site`) and
   link it from the README's "Documentation" section instead of the manual's source.
 - [x] Gate 6 for `1.0.0-RC.1`: the Ceph suites green locally (2026-11-26, and 2026-12-02 on its

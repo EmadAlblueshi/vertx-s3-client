@@ -160,10 +160,10 @@ revamp roadmap, phases and recorded decisions. Follow it; when it and this file 
 **Releases:** a version is published only once it passes the gates in the "1.0.0 release gates"
 section of [`docs/REVAMP_PLAN.md`](docs/REVAMP_PLAN.md). Release candidates are versioned
 `1.0.0-RC.N` and tagged `v1.0.0-RC.N` (owner decision, 2026-12-02): `1.0.0-RC.1` (Vert.x 5.2.3)
-was released on 2026-12-03, and `1.0.0-RC.2` (CopyObject, Vert.x 5.2.3) was tagged on 2026-12-11
-and published on 2026-12-13.
-`1.0.0-RC.3` follows with the Vert.x 5.2.5 bump (owner decision, 2026-12-17), the range metadata
-and `S3ClientException.isOutcomeUnknown()`, then `1.0.0` (owner decisions, 2026-12-04 and
+was released on 2026-12-03, `1.0.0-RC.2` (CopyObject, Vert.x 5.2.3) was tagged on 2026-12-11
+and published on 2026-12-13, and `1.0.0-RC.3` (the range metadata and
+`S3ClientException.isOutcomeUnknown()`, Vert.x 5.2.5 by owner decision, 2026-12-17) was released
+on 2026-12-18. The next release candidate follows, then `1.0.0` (owner decisions, 2026-12-04 and
 2026-12-11).
 Only the owner relaxes or drops a gate. After `1.0.0-RC.1`, no existing public signature changes
 (§2 of the rules): a new capability is a new method or a trailing `@Nullable` options overload,
